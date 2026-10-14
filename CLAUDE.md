@@ -19,7 +19,7 @@ A personal, tamper-resistant website/app self-control blocker for Windows — Sa
 - **No data loss on hosts restore:** only ever touch the MonkMode marker block (`#### MonkMode Entries ####`), never the user's own hosts content.
 - **Never force-push or rewrite history on the `monkmode` branch** — everything is committed and pushed as of 12/06/2026 eve; the remote history is the safety net. Don't disturb git state otherwise — no reset/checkout/rebase unless asked.
 - The untouched original Cold Turkey survives as the root commit of `monkmode` history (`c0838c4` "0.6 Serious") — there is no `master` branch any more; never rewrite history beneath it.
-- Crypto is documented-weak by design (`Simple3Des`/`mm_textbox`, hardcoded symmetric key, no HMAC) and is **Phase-3-owned (B7)** — not a new finding; don't re-flag it.
+- Crypto: the *encryption* is documented-weak by design (`Simple3Des`/`mm_textbox`, hardcoded symmetric key) and is **Phase-3-owned (B7)** — not a new finding; don't re-flag it. Config *integrity* is separate: an HMAC-SHA256 MAC over the decrypted values with a per-block DPAPI-protected key (`MonkMode/ConfigIntegrity.vb:21`, `:315`).
 
 ## Working style
 One slice per session · Phase 1 done; Phase 2 (threat model) deferred — don't start without asking; Phase 3 (hardening, B1–B11) is the backlog.
