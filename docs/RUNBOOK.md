@@ -520,7 +520,7 @@ Everything here was **found, understood and deliberately accepted** for the v1.1
 line — the P3 tail of the 19/08/2026 adversarial bug-hunt plus the residuals the
 nine fix slices recorded rather than chased. None of them lifts, shortens or
 weakens a block: they over-block, fail soft, or are cosmetic. Source for each is
-`logs\2026-08-19-v11-bughunt.md` (finding ids) and the FX1–FX9 commit messages.
+`OneDrive\dev\repos\monk-mode\_archive\logs\2026-08-19-v11-bughunt.md` (finding ids) and the FX1–FX9 commit messages.
 
 ### 5.1 Input and CLI
 
@@ -761,4 +761,4 @@ where noted). Cites are `file:line` at the time of writing.
   `MM_notify\MM_notify\Form1.vb:146` (2 s) and watched browsers
   `MM_notify\MM_notify\UrlWatch.vb:547`; `-InstallDir` DACL `tools\install.ps1`
   §"admin-only DACL" block (:167-230). Findings F17–F61 and the FX residuals:
-  `logs\2026-08-19-v11-bughunt.md` + the FX1–FX9 commit messages.
+  `OneDrive\dev\repos\monk-mode\_archive\logs\2026-08-19-v11-bughunt.md` + the FX1–FX9 commit messages.

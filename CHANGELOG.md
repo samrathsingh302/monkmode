@@ -300,7 +300,7 @@ adversarial bug-hunt found. Gated on an elevated smoke batch, which ran on
 ### Fixed
 
 Nine fix slices closing the 19/08/2026 bug-hunt's P0/P1/P2 ladder
-(`logs\2026-08-19-v11-bughunt.md`):
+(`OneDrive\dev\repos\monk-mode\_archive\logs\2026-08-19-v11-bughunt.md`):
 
 - **FX1 (F1, P0) — the one fail-open in the report.** The v10 canonical stopped
   covering the global `[Schedule] Spec`/`ActiveUntil` the service still enforces
