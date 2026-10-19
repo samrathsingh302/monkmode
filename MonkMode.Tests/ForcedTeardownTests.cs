@@ -44,7 +44,7 @@
 //
 // The original F70 narrative, kept because it is why the writer exists at all:
 //
-// WHAT SMOKE B FOUND (20/08/2026, logs\2026-08-20-smoke-b.md §3). `monkmode unblock --force`
+// WHAT SMOKE B FOUND (20/08/2026, _archive\logs\2026-08-20-smoke-b.md §3). `monkmode unblock --force`
 // removed the enforcement - watchdog pair killed, service DELETED, hosts stripped, snapshot and
 // backup gone, `status` printing "no block has ever been installed on this machine" - and then
 // left the ARMED CONFIG sitting on disk. Two guards read nothing but that file:

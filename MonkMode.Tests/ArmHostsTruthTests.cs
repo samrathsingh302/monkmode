@@ -594,7 +594,7 @@ public class ArmSlotStoresTrimmedValuesTests
 
 // ---- 5. F71: a full arm -> teardown cycle must leave hosts BYTE-IDENTICAL ----
 //
-// The 20/08 smoke (logs\2026-08-20-smoke-b.md section 3) measured the real hosts file going
+// The 20/08 smoke (_archive\logs\2026-08-20-smoke-b.md section 3) measured the real hosts file going
 // 1051 -> 1049 bytes across one arm/teardown cycle - `diff` against the baseline reported a
 // single hunk, "\ No newline at end of file". Every user LINE survived, so this was never
 // data loss, but the smoke's own "hosts byte-identical" assertion was not true.
