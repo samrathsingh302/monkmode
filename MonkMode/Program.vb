@@ -27,6 +27,7 @@
 '      monkmode stats                      (read-only summary of your block history)
 '      monkmode add    --sites c.com[,d.com] [--id N]
 '      monkmode unblock --code <CODE>      (submit the partner code — service verifies + lifts)
+'      monkmode door                       (the arm door's task: arms door\inbox requests - ArmDoor.vb)
 '      monkmode help
 '
 '    Ledger 319 (30/08/2026): a running block has exactly TWO ends - its own end time,
@@ -55,6 +56,17 @@ Module Program
 
         Dim verb As String = args(0).ToLowerInvariant()
         Try
+            ' The arm door (15/12/2026): run by the MonkMode-ArmDoor task as LocalSystem. Taken
+            ' before anything else here, so `door` itself touches nothing but door\ - each request
+            ' it arms comes back through this Main as a plain `block` (ArmDoor.ArmThroughBlock).
+            ' Any argument after the verb: usage, exit 1, nothing processed.
+            If verb = "door" Then
+                Dim doorExit As Integer = ArmDoor.Run(args, Path.Combine(Blocker.AppDir(), ArmDoor.DoorFolderName),
+                                                      Function() DateTime.UtcNow, TimeZoneInfo.Local,
+                                                      AddressOf ArmDoor.ArmThroughBlock)
+                If doorExit = ArmDoor.ExitUsage Then PrintUsage()
+                Return doorExit
+            End If
             ' T5 round 3 (A6): a `block --file` that cannot be read refuses HERE, before the
             ' restore below can write the primary config - the refusal precedes every side effect.
             ' The list it read is carried into DoBlock, so the file is read once.
@@ -1823,6 +1835,7 @@ Module Program
         Console.WriteLine("  monkmode schedule --validate --sites a.com --windows ""Mon-Fri 09:00-17:00""  (check a schedule without arming it)")
         Console.WriteLine("  monkmode unblock --code <CODE>  (the ONLY early exit: submit the partner accountability code; the service verifies it and lifts within ~10s)")
         Console.WriteLine("  monkmode version  (which release and which build this machine is running)")
+        Console.WriteLine("  monkmode door     (no arguments; run every minute by the MonkMode-ArmDoor task - arms the requests left in door\inbox)")
         Console.WriteLine("  monkmode help")
         Console.WriteLine("")
         Console.WriteLine("Notes:")

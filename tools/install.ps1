@@ -32,6 +32,10 @@
 #      the install dir's own and a fresh install starts clean (F72).
 #   4a. If -InstallDir pointed somewhere OUTSIDE Program Files, stamps the admin-only write
 #      ACL on it by hand (F32) - see "WHY PROGRAM FILES" below for what that ACL is for.
+#   4c. Creates the ARM DOOR (15/12/2026): door\, door\inbox, door\outbox under the install
+#      dir with their own ACLs, and registers the MonkMode-ArmDoor scheduled task (LocalSystem,
+#      at startup and every minute) that runs `monkmode door` while a request waits. A standard
+#      user can then ADD a block without a UAC prompt; nothing it can write lifts or shortens one.
 #   5. Adds C:\Program Files\MonkMode\ to the MACHINE PATH, idempotently (no duplicate
 #      entries on re-run).
 #
@@ -115,12 +119,124 @@ $dataFiles = @(
 
 $serviceName = 'MONKMODE'
 
+# ============================================================================
+# The arm door, held quiet (15/12/2026). The SAME helpers are in tools\uninstall.ps1 -
+# keep the two copies in step by hand, like $dataFiles.
+#
+# The MonkMode-ArmDoor task can ARM A BLOCK at any minute. A safety check that runs while a
+# door run is in flight can pass, and the run then arms a block before the destructive steps.
+# So, before the first safety check: disable the task (no new run starts), then wait out a
+# run in flight - NEVER stop it: a run killed mid-arm leaves a half-armed block - by taking
+# door\door.lock exclusively. Every door run holds that lock for its whole run, so holding
+# it proves no run is in flight, and none can arm while it is held. The lock is held
+# through the destructive steps. A refusal or failure on the way out re-enables the task
+# (try/finally), so a refusal never leaves the door silently off.
+# ============================================================================
+
+$doorTask = 'MonkMode-ArmDoor'
+
+# A new door.lock, created with its own protected ACL in ONE step (SYSTEM and Administrators
+# full, nothing else) - never a moment with door\'s inherited Users read. Returned open,
+# unshared.
+function New-DoorLockFile {
+    param([string]$LockPath)
+    $sec = New-Object Security.AccessControl.FileSecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)),
+        'FullControl', 'Allow')))
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)),
+        'FullControl', 'Allow')))
+    return [IO.FileStream]::new($LockPath, [IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]'Read, Write', [IO.FileShare]::None, 4096,
+        [IO.FileOptions]::None, $sec)
+}
+
+# door\door.lock taken exclusively, or $null when there is no door to hold: no door\ folder
+# (no door has ever run there), or a door\ that is a link (monkmode door does nothing in one).
+# Throws when the lock is not a plain file.
+function Open-DoorLock {
+    param([string]$DoorDir)
+    if (-not (Test-Path -LiteralPath $DoorDir)) { return $null }
+    if ((Get-Item -LiteralPath $DoorDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+    $lockPath = Join-Path $DoorDir 'door.lock'
+    if (-not (Test-Path -LiteralPath $lockPath)) { return (New-DoorLockFile $lockPath) }
+    $lockItem = Get-Item -LiteralPath $lockPath -Force
+    if (($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lockItem.PSIsContainer) {
+        throw "'$lockPath' is not a plain file, so the arm door cannot be proved idle. Changing nothing."
+    }
+    return [IO.FileStream]::new($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+# Disable the task, then wait (bounded) until it is not Running and the lock is ours. A run in
+# flight is waited out, never stopped. $Quiet carries what to undo: .Disabled (this script
+# disabled the task - set BEFORE the call, so a throw inside it still re-enables) and .Lock.
+function Enter-DoorQuiet {
+    param($Quiet, [string]$DoorDir, [int]$TimeoutSeconds = 60)
+    $task = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+    if (($null -ne $task) -and ($task.State -ne 'Disabled')) {
+        $Quiet.Disabled = $true
+        Disable-ScheduledTask -TaskName $doorTask | Out-Null
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $now = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+        if (($null -eq $now) -or ($now.State -ne 'Running')) {
+            try {
+                $Quiet.Lock = Open-DoorLock $DoorDir
+                return
+            } catch {
+                # Only "a door run still holds it" (sharing/lock violation) is waited out.
+                $e = $_.Exception
+                while (($null -ne $e.InnerException) -and -not ($e -is [IO.IOException])) { $e = $e.InnerException }
+                $code = $e.HResult -band 0xFFFF
+                if (-not (($e -is [IO.IOException]) -and (($code -eq 32) -or ($code -eq 33)))) { throw }
+            }
+        }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    throw ("The arm door ($doorTask) did not go idle within $TimeoutSeconds s - a door run may be arming a block right now. " +
+           "Refusing, and changing nothing; wait a minute and re-run.")
+}
+
+# Release the lock and re-enable the task this script disabled (if it still exists). Never
+# throws, so the error that brought us here is the one reported.
+function Exit-DoorQuiet {
+    param($Quiet)
+    if ($null -ne $Quiet.Lock) {
+        try { $Quiet.Lock.Dispose() } catch { }
+        $Quiet.Lock = $null
+    }
+    if ($Quiet.Disabled) {
+        $Quiet.Disabled = $false
+        try {
+            if (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue) {
+                Enable-ScheduledTask -TaskName $doorTask | Out-Null
+            }
+        } catch {
+            Write-Host "WARNING: could not re-enable the $doorTask task ($_). Re-enable it by hand: Enable-ScheduledTask -TaskName $doorTask" -ForegroundColor Yellow
+        }
+    }
+}
+
 # ---- 1. Elevation self-check -------------------------------------------------
 $principal = New-Object Security.Principal.WindowsPrincipal(
     [Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
     throw "install.ps1 must be run from an ELEVATED (Administrator) prompt: it writes to '$InstallDir' and edits the machine PATH."
 }
+
+# ---- 1a. Hold the arm door quiet before the first safety check ----------------
+# See "The arm door, held quiet" above. Everything from here to the end of the script runs
+# inside this try, so its finally re-enables the task on any refusal or failure (a success
+# re-registers it, enabled, in step 4c). The lock is released at the end of step 4c. The
+# steps inside are deliberately NOT re-indented, so they read exactly as they did before.
+# Pending request files are left alone: the door handles them once it is back on.
+$doorQuiet = [pscustomobject]@{ Disabled = $false; Lock = $null }
+try {
+Enter-DoorQuiet $doorQuiet (Join-Path $InstallDir 'door')
 
 # ---- 2. Refuse while the MONKMODE service exists (R9 freeze) ------------------
 # Never upgrade the binaries across an armed block. An existing service registration
@@ -348,6 +464,129 @@ try {
     Write-Host "WARNING: could not set the Users:Modify ACE on $statsDir - MonkMode will still block; only the counters may not record. ($_)" -ForegroundColor Yellow
 }
 
+# ---- 4c. The arm door: door\, door\inbox, door\outbox and the MonkMode-ArmDoor task ----
+# 15/12/2026 (verified batch "arm door + block page", fix A). A standard user drops a one-line
+# request (`v1 <site names> <end>`) into door\inbox; the task runs `monkmode door` as
+# LocalSystem every minute, which validates it against its own frozen table and arms it as a
+# plain `block --sites ... --until ...` (MonkMode\ArmDoor.vb). The door only ADDS a block.
+#
+# Under the install dir, never under %ProgramData%\MonkMode (Users:Modify, step 4b): the parent
+# is admin-write only, so a standard user cannot swap these folders for a junction. The ACLs,
+# each with inheritance broken and built from empty (the 4a pattern):
+#   door\    SYSTEM + Administrators full; Users read (door.log lives here).
+#   inbox\   SYSTEM + Administrators full; Users may list the folder and create files in it,
+#            this folder only - no subfolders, no delete, no change to anyone's file or the folder.
+#   outbox\  SYSTEM + Administrators full; Users read.
+#   door.lock  SYSTEM + Administrators full, nothing else: a standard user who could open it
+#            unshared would switch the door off (monkmode door runs one at a time on it).
+# A folder that already exists as a reparse point refuses the install; one with an owner other
+# than SYSTEM or Administrators has its owner reset to Administrators before the ACL is stamped.
+#
+# A FAILURE HERE IS FATAL, like 4a: the installer stops before the PATH edit.
+$doorDir   = Join-Path $installFull 'door'
+$inboxDir  = Join-Path $doorDir 'inbox'
+$outboxDir = Join-Path $doorDir 'outbox'
+try {
+    # Well-known SIDs, not names (localised on a non-English Windows).
+    $systemSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminsSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $usersSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+    $tree = 'ObjectInherit,ContainerInherit'
+
+    # In order: door\ is checked before anything is created inside it.
+    foreach ($d in @($doorDir, $inboxDir, $outboxDir)) {
+        if (Test-Path -LiteralPath $d) {
+            $item = Get-Item -LiteralPath $d -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "'$d' already exists as a reparse point (a junction or link) - refusing to use it."
+            }
+            if (-not $item.PSIsContainer) {
+                throw "'$d' already exists and is not a folder."
+            }
+            $owner = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier])
+            if (($owner -ne $systemSid) -and ($owner -ne $adminsSid)) {
+                $ownerAcl = Get-Acl -LiteralPath $d
+                $ownerAcl.SetOwner($adminsSid)
+                Set-Acl -LiteralPath $d -AclObject $ownerAcl
+                Write-Host "  '$d' was owned by $owner - owner reset to Administrators." -ForegroundColor Yellow
+            }
+        } else {
+            New-Item -ItemType Directory -Path $d | Out-Null
+        }
+
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $systemSid, 'FullControl', $tree, 'None', 'Allow')))
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $adminsSid, 'FullControl', $tree, 'None', 'Allow')))
+        if ($d -eq $inboxDir) {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                $usersSid, 'ListDirectory, CreateFiles', 'None', 'None', 'Allow')))
+        } else {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                $usersSid, 'ReadAndExecute', $tree, 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $d -AclObject $acl
+    }
+    $doorLock = Join-Path $doorDir 'door.lock'
+    if (Test-Path -LiteralPath $doorLock) {
+        $lockItem = Get-Item -LiteralPath $doorLock -Force
+        if ($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "'$doorLock' already exists as a reparse point (a link) - refusing to use it."
+        }
+        if ($lockItem.PSIsContainer) {
+            throw "'$doorLock' already exists and is not a file."
+        }
+    } else {
+        # Created admin-only in one step (no moment with door\'s Users read), and held from
+        # here to the end of this step like a lock step 1a took.
+        $doorQuiet.Lock = New-DoorLockFile $doorLock
+    }
+    $lockAcl = New-Object Security.AccessControl.FileSecurity
+    $lockAcl.SetAccessRuleProtection($true, $false)
+    $lockAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        $systemSid, 'FullControl', 'Allow')))
+    $lockAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        $adminsSid, 'FullControl', 'Allow')))
+    Set-Acl -LiteralPath $doorLock -AclObject $lockAcl
+
+    Write-Host "Arm door folders ready: $doorDir (inbox: Users list + create files only; outbox and log: Users read; door.lock: admin-only)."
+
+    # The task. LocalSystem, highest; at startup AND from now, then every minute, indefinitely
+    # (the startup trigger covers later boots, the one-off trigger this one - no reboot needed).
+    # One instance at a time; runs on battery; a run still going after 10 minutes is ended, so
+    # one stuck run cannot hold the door shut. cmd.exe by its full path, never PATH; the
+    # `if exist` keeps monkmode.exe unstarted while the inbox holds no request.
+    $cmdExe   = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $doorExe  = Join-Path $installFull 'monkmode.exe'
+    $doorArgs = "/d /c if exist ""$inboxDir\*.req"" ""$doorExe"" door"
+    $doorAction = New-ScheduledTaskAction -Execute $cmdExe -Argument $doorArgs -WorkingDirectory $installFull
+    $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $atStartup = New-ScheduledTaskTrigger -AtStartup
+    $atStartup.Repetition = $everyMinute.Repetition
+    $doorPrincipal = New-ScheduledTaskPrincipal -UserId $systemSid.Value -LogonType ServiceAccount -RunLevel Highest
+    $doorSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskName $doorTask -Action $doorAction -Trigger @($atStartup, $everyMinute) `
+        -Principal $doorPrincipal -Settings $doorSettings -Force | Out-Null
+    if (-not (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue)) {
+        throw "the task '$doorTask' is not registered after Register-ScheduledTask."
+    }
+    Write-Host "Registered the $doorTask task (LocalSystem, at startup and every minute): $cmdExe $doorArgs"
+    # The task is back, enabled: release the lock (step 1a) so the door can run again.
+    if ($null -ne $doorQuiet.Lock) {
+        $doorQuiet.Lock.Dispose()
+        $doorQuiet.Lock = $null
+    }
+} catch {
+    throw ("The arm door step failed ($_). The payload has been copied but the door is NOT set up. " +
+           "The installer has stopped BEFORE the PATH edit. Nothing about any block has changed; fix the cause and re-run.")
+}
+
 # ---- 5. Add the install dir to the MACHINE PATH, idempotently ----------------
 # Read the current machine PATH, split into entries, and only append if the install dir
 # is not already there (case-insensitive, trailing-backslash-insensitive) - so re-running
@@ -400,3 +639,9 @@ Write-Host "every monkmode command from a prompt that is ALREADY elevated and th
 Write-Host ""
 Write-Host "To remove MonkMode later, run tools\uninstall.ps1 (elevated) once no block is active - it is"
 Write-Host "fail-closed and refuses while a block is enforcing. Or remove by hand per docs\RUNBOOK.md section 3."
+
+} finally {
+    # Closes the try opened at step 1a: release the door lock if still held, and re-enable the
+    # task if this run disabled it and it still exists (a refusal or a failure part-way).
+    Exit-DoorQuiet $doorQuiet
+}

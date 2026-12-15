@@ -696,15 +696,276 @@ Friend Module UrlWatch
                                ByVal patterns As IEnumerable(Of String),
                                ByVal lastActionTick As Long,
                                ByVal nowTick As Long) As String
+        ' Batch 15/12 fix B: the --urls half of TickDecide, with no site slots - so this is
+        ' the same four gates and the same RedirectTargetFor it always was.
+        Dim hit As WatchHit = TickDecide(processName, patterns, Nothing, "", lastActionTick, nowTick,
+                                         AddressOf ReadForegroundUrlSafe)
+        If hit.Kind = WatchHitKind.Url Then Return hit.Target
+        Return ""
+    End Function
+
+    ' ==================================================================
+    ' Batch 15/12/2026 fix B - the block page for --sites hosts
+    ' ==================================================================
+    '
+    '    A --sites block sinkholes the host, so the browser shows "This site can't be
+    '    reached". The watcher now ALSO notices a front tab whose host the hosts file
+    '    blocks, and sends it to a static local page that says until when. DISPLAY ONLY:
+    '    the hosts block is the enforcement and nothing here reads or writes it.
+
+    '    How long one host's toast stays latched after it was shown.
+    Friend Const SiteToastLatchMs As Long = 5L * 60L * 1000L
+
+    '    The static page shipped beside mm_notify.exe (MM_notify.vbproj content item).
+    Friend Const BlockPageFileName As String = "blocked.html"
+
+    '    Parity twin of Blocker.HostsVariantPrefixes (MonkMode\Blocker.vb).
+    Private ReadOnly SiteVariantPrefixes As String() = {"www.", "m.", "web.", "mobile."}
+
+    '    The exact host names the hosts file carries for ONE typed site: the parity copy of
+    '    Blocker.NormalizeDomain + the BuildHostsEntries expansion (a one-dot domain without
+    '    "www." also gets www./m./web./mobile.). Parity-pinned against
+    '    Blocker.BuildHostsEntries by SiteRedirectTests. Pure; never throws.
+    Friend Function HostsNamesForSite(ByVal site As String) As List(Of String)
+        Dim names As New List(Of String)
+        If site Is Nothing Then Return names
+        Dim d As String = site.Trim().ToLowerInvariant()
+        If d.Contains("://") Then d = d.Substring(d.IndexOf("://") + 3)
+        Dim slash As Integer = d.IndexOf("/"c)
+        If slash >= 0 Then d = d.Substring(0, slash)
+        d = d.Trim()
+        If d = "" Then Return names
+        names.Add(d)
+        If Not d.StartsWith("www.") AndAlso d.IndexOf("."c) = d.LastIndexOf("."c) Then
+            For Each prefix As String In SiteVariantPrefixes
+                names.Add(prefix & d)
+            Next
+        End If
+        Return names
+    End Function
+
+    '    Does the hosts file block this front-tab host, for any of these sites? `host` is
+    '    HostOfNormalized(NormalizeUrlForMatch(url)), so its leading "www." is already gone -
+    '    which is also what the unfocused omnibox shows - hence "www." & host is checked too.
+    '    EXACT NAME, never substring: "notinstagram.com" and "instagram.com.evil.example" are
+    '    not instagram.com. Pure; never throws.
+    Friend Function HostCoveredBySites(ByVal host As String, ByVal sites As IEnumerable(Of String)) As Boolean
+        If String.IsNullOrEmpty(host) OrElse sites Is Nothing Then Return False
+        Dim h As String = host.Trim().ToLowerInvariant()
+        If h = "" Then Return False
+        For Each s As String In sites
+            For Each n As String In HostsNamesForSite(s)
+                If String.Equals(n, h, StringComparison.Ordinal) OrElse
+                   String.Equals(n, "www." & h, StringComparison.Ordinal) Then Return True
+            Next
+        Next
+        Return False
+    End Function
+
+    '    One slot as the site watcher sees it: its sites and its three stamps, all decrypted
+    '    to en-CA plaintext by the reader ("" = absent; anything unparseable = present but
+    '    unmeasurable). WindowSites are the slot's ScheduleSpec "sites=" list.
+    Friend Class SiteSlot
+        Public Sites As New List(Of String)
+        Public UntilText As String = ""
+        Public StartAtText As String = ""
+        Public WindowUntilText As String = ""
+        Public WindowSites As New List(Of String)
+    End Class
+
+    '    Covered = some live slot blocks the host. Remaining = the LATEST end among them on
+    '    the HighWater timeline, or Nothing when any covering slot has no knowable end (a
+    '    pending slot, an unmeasurable stamp): printing an earlier end than the real one would
+    '    be a false promise, so no time is shown at all.
+    Friend Class SiteCoverage
+        Public Covered As Boolean = False
+        Public Remaining As TimeSpan? = Nothing
+    End Class
+
+    '    Does this deadline still hold against the mark? Absent => no; elapsed => no; present
+    '    but unmeasurable => yes with no end (fail towards "blocked"); else yes with the span.
+    Private Function DeadlineHolds(ByVal deadlineText As String, ByVal highWaterText As String,
+                                   ByRef remaining As TimeSpan?) As Boolean
+        remaining = Nothing
+        If String.IsNullOrEmpty(deadlineText) Then Return False
+        Dim r As TimeSpan? = Notifications.RemainingFromMark(deadlineText, highWaterText)
+        If r Is Nothing Then Return True
+        If r.Value.TotalSeconds <= 0 Then Return False
+        remaining = r
+        Return True
+    End Function
+
+    '    The one fold both questions share. A slot's sites are live when its own Until is
+    '    still ahead of HighWater (running), when it is PENDING (StartAt set, no Until - the
+    '    service keeps its sites in hosts, Service1.SlotContributesLists), or when its schedule
+    '    window is open (ScheduleActiveUntil ahead, which also covers WindowSites). An expired
+    '    slot contributes nothing. `test` says whether a site list counts.
+    Private Function FoldSlots(ByVal slots As IEnumerable(Of SiteSlot), ByVal highWaterText As String,
+                               ByVal test As Func(Of List(Of String), Boolean)) As SiteCoverage
+        Dim result As New SiteCoverage
+        If slots Is Nothing Then Return result
+        Dim latest As TimeSpan? = Nothing
+        Dim endUnknown As Boolean = False
+        For Each s As SiteSlot In slots
+            If s Is Nothing Then Continue For
+            Dim spans As New List(Of TimeSpan?)
+            Dim r As TimeSpan? = Nothing
+            If DeadlineHolds(s.UntilText, highWaterText, r) AndAlso test(s.Sites) Then spans.Add(r)
+            If String.IsNullOrEmpty(s.UntilText) AndAlso Not String.IsNullOrEmpty(s.StartAtText) AndAlso test(s.Sites) Then spans.Add(Nothing)
+            If DeadlineHolds(s.WindowUntilText, highWaterText, r) AndAlso (test(s.Sites) OrElse test(s.WindowSites)) Then spans.Add(r)
+            For Each span As TimeSpan? In spans
+                result.Covered = True
+                If span Is Nothing Then
+                    endUnknown = True
+                ElseIf latest Is Nothing OrElse span.Value > latest.Value Then
+                    latest = span
+                End If
+            Next
+        Next
+        If result.Covered AndAlso Not endUnknown Then result.Remaining = latest
+        Return result
+    End Function
+
+    '    Is this host blocked by a live slot, and until when? Total: any failure => not
+    '    covered, i.e. the watcher does nothing.
+    Friend Function SiteCoverageFor(ByVal host As String, ByVal slots As IEnumerable(Of SiteSlot),
+                                    ByVal highWaterText As String) As SiteCoverage
         Try
-            If Not IsWatchedBrowser(processName) Then Return ""
-            If Not HasAnyPattern(patterns) Then Return ""
-            If Not ShouldActOnHit(lastActionTick, nowTick, RedirectCooldownMs) Then Return ""
-            Dim url As String = ReadForegroundUrlSafe()
-            If url Is Nothing OrElse url.Length = 0 Then Return ""
-            Return RedirectTargetFor(url, patterns)
+            If String.IsNullOrEmpty(host) Then Return New SiteCoverage
+            Return FoldSlots(slots, highWaterText, Function(l) HostCoveredBySites(host, l))
+        Catch ex As Exception
+            Return New SiteCoverage
+        End Try
+    End Function
+
+    '    Does any live slot carry a site at all? The site half's read gate. Total.
+    Friend Function HasLiveSite(ByVal slots As IEnumerable(Of SiteSlot), ByVal highWaterText As String) As Boolean
+        Try
+            Return FoldSlots(slots, highWaterText, Function(l) HasAnyPattern(l)).Covered
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
+    '    The page target: file:///<exe folder>/blocked.html#h=<host>&u=<until>&r=<remaining>,
+    '    every path segment and every fragment value percent-encoded. "" (no redirect) for a
+    '    folder that is not a plain drive-letter path, or for no host. Pure; never throws.
+    Friend Function BlockPageTarget(ByVal exeFolder As String, ByVal host As String,
+                                    ByVal untilText As String, ByVal remainingText As String) As String
+        Try
+            If String.IsNullOrWhiteSpace(exeFolder) OrElse String.IsNullOrEmpty(host) Then Return ""
+            If exeFolder.Length < 3 Then Return ""     ' "C:" is drive-relative, not a folder
+            Dim full As String = System.IO.Path.Combine(exeFolder, BlockPageFileName)
+            Dim drive As Char = Char.ToUpperInvariant(full(0))
+            If drive < "A"c OrElse drive > "Z"c OrElse full(1) <> ":"c Then Return ""
+            If full(2) <> "\"c AndAlso full(2) <> "/"c Then Return ""
+            Dim sb As New System.Text.StringBuilder("file:///")
+            sb.Append(drive).Append(":"c)
+            For Each seg As String In full.Substring(3).Split("\"c, "/"c)
+                If seg = "" OrElse seg = "." OrElse seg = ".." Then Return ""
+                sb.Append("/"c).Append(Uri.EscapeDataString(seg))
+            Next
+            sb.Append("#h=").Append(Uri.EscapeDataString(host))
+            sb.Append("&u=").Append(Uri.EscapeDataString(If(untilText, "")))
+            sb.Append("&r=").Append(Uri.EscapeDataString(If(remainingText, "")))
+            Return sb.ToString()
         Catch ex As Exception
             Return ""
+        End Try
+    End Function
+
+    '    Remembers when each host's toast was last shown, so one host toasts at most once
+    '    per span. Thread-safe (the pass runs on a pool thread).
+    Friend Class HostLatch
+        Private ReadOnly marks As New Dictionary(Of String, Long)(StringComparer.OrdinalIgnoreCase)
+        Private ReadOnly gate As New Object()
+        Private ReadOnly spanMs As Long
+
+        Public Sub New(ByVal spanMs As Long)
+            Me.spanMs = spanMs
+        End Sub
+
+        '    True (and the host is latched from nowTick) when it was not taken in the last span.
+        Public Function TryTake(ByVal host As String, ByVal nowTick As Long) As Boolean
+            If String.IsNullOrEmpty(host) Then Return False
+            SyncLock gate
+                Dim last As Long
+                If marks.TryGetValue(host, last) AndAlso Not ShouldActOnHit(last, nowTick, spanMs) Then Return False
+                marks(host) = nowTick
+                Return True
+            End SyncLock
+        End Function
+    End Class
+
+    '    Is this omnibox text a local path ("C:/...", "C:\...")? Chromium can show the block
+    '    page without its file:/// scheme, and NormalizeUrlForMatch would then read the drive
+    '    letter as the host "c" - so the site half never acts on one (no redirect loop).
+    Friend Function LooksLikeLocalPath(ByVal raw As String) As Boolean
+        If raw Is Nothing Then Return False
+        Dim s As String = raw.Trim()
+        If s.Length < 3 Then Return False
+        Dim c As Char = Char.ToLowerInvariant(s(0))
+        Return c >= "a"c AndAlso c <= "z"c AndAlso s(1) = ":"c AndAlso (s(2) = "/"c OrElse s(2) = "\"c)
+    End Function
+
+    Friend Enum WatchHitKind
+        None
+        Url
+        Site
+    End Enum
+
+    '    What one beat decided: nothing, a --urls redirect to Target, or a blocked Host with
+    '    its Remaining span (Nothing = no knowable end).
+    Friend Class WatchHit
+        Public Kind As WatchHitKind = WatchHitKind.None
+        Public Target As String = ""
+        Public Host As String = ""
+        Public Remaining As TimeSpan? = Nothing
+    End Class
+
+    '    One watch beat, both halves, ONE address-bar read. The gates of TickTarget, with the
+    '    pattern gate widened to "a pattern OR a live site"; then a --urls match wins with its
+    '    exact present target, and only a URL no pattern redirects is tested against the
+    '    sites. `readUrl` is the address-bar reader (production: ReadForegroundUrlSafe), taken
+    '    as a parameter so a test needs no process-global hook. Total: any throw => None.
+    Friend Function TickDecide(ByVal processName As String,
+                               ByVal patterns As IEnumerable(Of String),
+                               ByVal siteSlots As IEnumerable(Of SiteSlot),
+                               ByVal highWaterText As String,
+                               ByVal lastActionTick As Long,
+                               ByVal nowTick As Long,
+                               ByVal readUrl As ForegroundUrlReader) As WatchHit
+        Try
+            If Not IsWatchedBrowser(processName) Then Return New WatchHit
+            Dim hasPatterns As Boolean = HasAnyPattern(patterns)
+            Dim hasSites As Boolean = HasLiveSite(siteSlots, highWaterText)
+            If Not hasPatterns AndAlso Not hasSites Then Return New WatchHit
+            If Not ShouldActOnHit(lastActionTick, nowTick, RedirectCooldownMs) Then Return New WatchHit
+            If readUrl Is Nothing Then Return New WatchHit
+            Dim url As String = readUrl()
+            If url Is Nothing OrElse url.Length = 0 Then Return New WatchHit
+            Dim hit As New WatchHit
+            If hasPatterns Then
+                Dim t As String = RedirectTargetFor(url, patterns)
+                If t.Length > 0 Then
+                    hit.Kind = WatchHitKind.Url
+                    hit.Target = t
+                    Return hit
+                End If
+            End If
+            If hasSites AndAlso Not LooksLikeLocalPath(url) Then
+                Dim host As String = HostOfNormalized(NormalizeUrlForMatch(url))
+                If host.Length = 0 OrElse Not IsPlausibleRedirectHost(host) Then Return hit
+                Dim cov As SiteCoverage = SiteCoverageFor(host, siteSlots, highWaterText)
+                If cov.Covered Then
+                    hit.Kind = WatchHitKind.Site
+                    hit.Host = host
+                    hit.Remaining = cov.Remaining
+                End If
+            End If
+            Return hit
+        Catch ex As Exception
+            Return New WatchHit
         End Try
     End Function
 

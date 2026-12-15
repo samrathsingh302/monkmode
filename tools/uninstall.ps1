@@ -53,6 +53,10 @@
 #   - The MONKMODE service registration IF it is present and STOPPED ('sc delete' on a
 #     stopped service only - the idle-leftover case, RUNBOOK 3.1). A running service is
 #     never touched (signal 1 would have refused).
+#   - The arm door (15/12/2026): the MonkMode-ArmDoor scheduled task, then the door\ folder
+#     (inbox, outbox, log) - all but door.lock, which stays held until monkmode.exe is gone
+#     (step 7a). Removed link-safe: a junction or link inside it is deleted as the link,
+#     never followed.
 #   - The install dir (C:\Program Files\MonkMode by default, or -InstallDir).
 #   - The MonkMode entry on the MACHINE PATH (idempotent, same normaliser as install.ps1).
 #   - The CURRENT user's notifier autorun (HKCU Run value 'MonkMode_notify',
@@ -233,6 +237,108 @@ function Get-UninstallDecision {
 }
 
 # ============================================================================
+# The arm door, held quiet (15/12/2026). The SAME helpers are in tools\install.ps1 -
+# keep the two copies in step by hand, like $dataFiles.
+#
+# The MonkMode-ArmDoor task can ARM A BLOCK at any minute. A safety check that runs while a
+# door run is in flight can pass, and the run then arms a block before the destructive steps.
+# So, before the first safety check: disable the task (no new run starts), then wait out a
+# run in flight - NEVER stop it: a run killed mid-arm leaves a half-armed block - by taking
+# door\door.lock exclusively. Every door run holds that lock for its whole run, so holding
+# it proves no run is in flight, and none can arm while it is held. The lock is held
+# through the destructive steps. A refusal or failure on the way out re-enables the task
+# (try/finally), so a refusal never leaves the door silently off.
+# ============================================================================
+
+$doorTask = 'MonkMode-ArmDoor'
+
+# A new door.lock, created with its own protected ACL in ONE step (SYSTEM and Administrators
+# full, nothing else) - never a moment with door\'s inherited Users read. Returned open,
+# unshared.
+function New-DoorLockFile {
+    param([string]$LockPath)
+    $sec = New-Object Security.AccessControl.FileSecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)),
+        'FullControl', 'Allow')))
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)),
+        'FullControl', 'Allow')))
+    return [IO.FileStream]::new($LockPath, [IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]'Read, Write', [IO.FileShare]::None, 4096,
+        [IO.FileOptions]::None, $sec)
+}
+
+# door\door.lock taken exclusively, or $null when there is no door to hold: no door\ folder
+# (no door has ever run there), or a door\ that is a link (monkmode door does nothing in one).
+# Throws when the lock is not a plain file.
+function Open-DoorLock {
+    param([string]$DoorDir)
+    if (-not (Test-Path -LiteralPath $DoorDir)) { return $null }
+    if ((Get-Item -LiteralPath $DoorDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+    $lockPath = Join-Path $DoorDir 'door.lock'
+    if (-not (Test-Path -LiteralPath $lockPath)) { return (New-DoorLockFile $lockPath) }
+    $lockItem = Get-Item -LiteralPath $lockPath -Force
+    if (($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lockItem.PSIsContainer) {
+        throw "'$lockPath' is not a plain file, so the arm door cannot be proved idle. Changing nothing."
+    }
+    return [IO.FileStream]::new($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+# Disable the task, then wait (bounded) until it is not Running and the lock is ours. A run in
+# flight is waited out, never stopped. $Quiet carries what to undo: .Disabled (this script
+# disabled the task - set BEFORE the call, so a throw inside it still re-enables) and .Lock.
+function Enter-DoorQuiet {
+    param($Quiet, [string]$DoorDir, [int]$TimeoutSeconds = 60)
+    $task = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+    if (($null -ne $task) -and ($task.State -ne 'Disabled')) {
+        $Quiet.Disabled = $true
+        Disable-ScheduledTask -TaskName $doorTask | Out-Null
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $now = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+        if (($null -eq $now) -or ($now.State -ne 'Running')) {
+            try {
+                $Quiet.Lock = Open-DoorLock $DoorDir
+                return
+            } catch {
+                # Only "a door run still holds it" (sharing/lock violation) is waited out.
+                $e = $_.Exception
+                while (($null -ne $e.InnerException) -and -not ($e -is [IO.IOException])) { $e = $e.InnerException }
+                $code = $e.HResult -band 0xFFFF
+                if (-not (($e -is [IO.IOException]) -and (($code -eq 32) -or ($code -eq 33)))) { throw }
+            }
+        }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    throw ("The arm door ($doorTask) did not go idle within $TimeoutSeconds s - a door run may be arming a block right now. " +
+           "Refusing, and changing nothing; wait a minute and re-run.")
+}
+
+# Release the lock and re-enable the task this script disabled (if it still exists). Never
+# throws, so the error that brought us here is the one reported.
+function Exit-DoorQuiet {
+    param($Quiet)
+    if ($null -ne $Quiet.Lock) {
+        try { $Quiet.Lock.Dispose() } catch { }
+        $Quiet.Lock = $null
+    }
+    if ($Quiet.Disabled) {
+        $Quiet.Disabled = $false
+        try {
+            if (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue) {
+                Enable-ScheduledTask -TaskName $doorTask | Out-Null
+            }
+        } catch {
+            Write-Host "WARNING: could not re-enable the $doorTask task ($_). Re-enable it by hand: Enable-ScheduledTask -TaskName $doorTask" -ForegroundColor Yellow
+        }
+    }
+}
+
+# ============================================================================
 # Live logic
 # ============================================================================
 
@@ -260,6 +366,14 @@ if (Test-Path $InstallDir) {
         throw "Refusing to uninstall from '$resolvedInstall': it looks like a source/working tree (contains .git or MonkMode.sln), not an installed copy."
     }
 }
+
+# ---- 2a. Hold the arm door quiet before the first safety check ----------------
+# See "The arm door, held quiet" above. Everything from here to the end of the script runs
+# inside this try, so its finally re-enables the task on any refusal or failure. The steps
+# inside are deliberately NOT re-indented, so they read exactly as they did before.
+$doorQuiet = [pscustomobject]@{ Disabled = $false; Lock = $null }
+try {
+Enter-DoorQuiet $doorQuiet (Join-Path $InstallDir 'door')
 
 # ---- 3. Read the three fail-closed signals (all read-only) -------------------
 $svc = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
@@ -290,6 +404,84 @@ if (-not $decision.Proceed) {
     throw "REFUSING to uninstall. $($decision.Reason)"
 }
 Write-Host "$($decision.Reason) Proceeding." -ForegroundColor Green
+Write-Host ""
+
+# ---- 4a. Remove the arm door: the MonkMode-ArmDoor task, then door\'s contents -
+# 15/12/2026 (verified batch "arm door + block page", fix A). Only past the fail-closed gate
+# above, like every other removal here. The task goes first, so the scheduler starts no new
+# run. door\ is then emptied (pending requests included) EXCEPT door.lock, which step 2a
+# still holds: it stays held through steps 5-7 and is released only in step 7a, once
+# monkmode.exe itself is gone.
+#
+# door\ is removed by Remove-DoorTree, NOT Remove-Item -Recurse: Windows PowerShell 5.1's
+# recursive delete can walk into a junction and delete what it points at. Here a reparse
+# point is deleted as the link itself and never entered. -Keep names one top-level entry to
+# leave in place, and then the folder itself stays too.
+function Remove-DoorTree {
+    param([string]$Dir, [string]$Keep = '')
+    foreach ($child in (Get-ChildItem -LiteralPath $Dir -Force)) {
+        if (($Keep -ne '') -and ($child.Name -eq $Keep)) { continue }
+        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($child.PSIsContainer) { [IO.Directory]::Delete($child.FullName, $false) }
+            else { [IO.File]::Delete($child.FullName) }
+        } elseif ($child.PSIsContainer) {
+            Remove-DoorTree $child.FullName
+        } else {
+            Remove-Item -LiteralPath $child.FullName -Force
+        }
+    }
+    if ($Keep -eq '') { [IO.Directory]::Delete($Dir, $false) }
+}
+
+# Step 7a. monkmode.exe goes FIRST, while the lock is still held: a door run the scheduler
+# launched just before the task was unregistered cannot arm while the lock is held (a door run
+# never waits for it - it finds it taken and exits), and once the exe is gone no later run can
+# start at all. Deleting the exe fails while any process runs it, so that is retried, bounded;
+# a timeout refuses with the lock still held (the finally releases it, and with the task gone
+# and the exe in place nothing has armed). Only then is the lock released and door\ removed.
+function Complete-DoorRemoval {
+    param($Quiet, [string]$InstallRoot, [int]$TimeoutSeconds = 30)
+    $exe = Join-Path $InstallRoot 'monkmode.exe'
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while (Test-Path -LiteralPath $exe) {
+        try {
+            Remove-Item -LiteralPath $exe -Force
+        } catch {
+            if ((Get-Date) -ge $deadline) {
+                throw "'$exe' is still in use after $TimeoutSeconds s, so the arm door cannot be closed for good. Stopping here; re-run once nothing is running monkmode."
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($null -ne $Quiet.Lock) {
+        $Quiet.Lock.Dispose()
+        $Quiet.Lock = $null
+    }
+    $doorDir = Join-Path $InstallRoot 'door'
+    if (Test-Path -LiteralPath $doorDir) {
+        if ((Get-Item -LiteralPath $doorDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            [IO.Directory]::Delete($doorDir, $false)
+        } else {
+            Remove-DoorTree $doorDir
+        }
+        Write-Host "Removed monkmode.exe, then the arm door folder '$doorDir'."
+    }
+}
+
+if (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $doorTask -Confirm:$false
+    Write-Host "Removed the $doorTask scheduled task."
+} else {
+    Write-Host "No $doorTask scheduled task to remove."
+}
+if ($null -ne $resolvedInstall) {
+    $doorDir = Join-Path $resolvedInstall 'door'
+    if ((Test-Path -LiteralPath $doorDir) -and
+        -not ((Get-Item -LiteralPath $doorDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-DoorTree $doorDir -Keep 'door.lock'
+        Write-Host "Emptied the arm door folder '$doorDir' (door.lock stays held until step 7a)."
+    }
+}
 Write-Host ""
 
 # ---- 5. Delete the service registration IF present and STOPPED ----------------
@@ -339,6 +531,14 @@ if (Test-PathHasEntry $machinePath $InstallDir) {
 }
 Write-Host ""
 
+# ---- 7a. monkmode.exe, then the door lock and door\ (see Complete-DoorRemoval, 4a) ----
+# The last point the lock can be held: step 8 removes the install dir, which the held lock
+# inside door\ would stop.
+if ($null -ne $resolvedInstall) {
+    Complete-DoorRemoval $doorQuiet $resolvedInstall
+    Write-Host ""
+}
+
 # ---- 8. Remove the install dir (keeping data unless -PurgeData) ---------------
 if ($null -eq $resolvedInstall) {
     Write-Host "Install dir '$InstallDir' does not exist - nothing to remove there."
@@ -377,3 +577,9 @@ if ($null -eq $resolvedInstall) {
 Write-Host ""
 Write-Host "MonkMode uninstalled." -ForegroundColor Green
 Write-Host "Verify: 'sc query $serviceName' should report the service does not exist, and the hosts file should have no '$hostsMarker' marker."
+
+} finally {
+    # Closes the try opened at step 2a: release the door lock, and re-enable the task if this
+    # run disabled it and it still exists (a refusal or a failure part-way).
+    Exit-DoorQuiet $doorQuiet
+}
