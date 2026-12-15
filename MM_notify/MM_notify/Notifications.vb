@@ -191,21 +191,25 @@ Friend Module Notifications
 
     ' Batch 15/12 fix B: the --sites block-page line - "instagram.com is blocked until 21:00 —
     ' 2 h 14 m left", or "instagram.com is blocked" when no end is known. remaining is on the
-    ' HighWater timeline, so the honest wall-clock end is nowWall + remaining. Pure; never throws.
-    Friend Function SiteBlockedMessage(ByVal host As String, ByVal remaining As TimeSpan?, ByVal nowWall As DateTime) As String
+    ' HighWater timeline, so the honest end is nowUtc + remaining, shown in `zone` (production:
+    ' TimeZoneInfo.Local). Adding in UTC, not local time, is what keeps the shown end right across
+    ' a clock change. Pure; never throws.
+    Friend Function SiteBlockedMessage(ByVal host As String, ByVal remaining As TimeSpan?, ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo) As String
         Dim h As String = If(host, "").Trim()
         If h = "" Then h = "This site"
-        Dim untilText As String = SiteUntilText(remaining, nowWall)
+        Dim untilText As String = SiteUntilText(remaining, nowUtc, zone)
         If untilText = "" Then Return h & " is blocked"
         Return h & " is blocked until " & untilText & " — " & SiteRemainingText(remaining) & " left"
     End Function
 
-    ' The wall-clock end: "21:00" when it falls on nowWall's date, else "Wed 16/12 21:00".
+    ' The end in `zone`: "21:00" when it falls on today's local date, else "Wed 16/12 21:00".
     ' "" for no end, an elapsed one, or one past the calendar. Pure; never throws.
-    Friend Function SiteUntilText(ByVal remaining As TimeSpan?, ByVal nowWall As DateTime) As String
+    Friend Function SiteUntilText(ByVal remaining As TimeSpan?, ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo) As String
         Try
             If remaining Is Nothing OrElse remaining.Value.TotalSeconds <= 0 Then Return ""
-            Dim endWall As DateTime = nowWall.Add(remaining.Value)
+            If zone Is Nothing Then Return ""
+            Dim nowWall As DateTime = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, zone)
+            Dim endWall As DateTime = TimeZoneInfo.ConvertTimeFromUtc(nowUtc.Add(remaining.Value), zone)
             If endWall.Date = nowWall.Date Then Return endWall.ToString("HH:mm", CultureInfo.InvariantCulture)
             Return endWall.ToString("ddd dd/MM HH:mm", CultureInfo.InvariantCulture)
         Catch ex As Exception

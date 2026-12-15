@@ -773,7 +773,7 @@ Public Class Form1
     ' user32 read, so a machine where the user is not in a browser never opens the config at
     ' all, and neither the disk nor UIAutomation is touched.
     Private Sub RunUrlWatchPass()
-        ' Read once, then hand the SAME name to TickTarget - which re-applies the P54 gate
+        ' Read once, then hand the SAME name to WatchStep, whose UrlWatch.TickDecide re-applies the P54 gate
         ' itself, so the decision function is complete on its own and this early exit is
         ' purely the cost saving it looks like.
         Dim procName As String = UrlWatch.ForegroundProcessNameSafe()
@@ -787,8 +787,8 @@ Public Class Form1
         Catch ex As Exception
             Return
         End Try
-        Dim outcome As WatchOutcome = WatchStep(ini, procName, Environment.TickCount64, DateTime.Now,
-                                                Application.StartupPath,
+        Dim outcome As WatchOutcome = WatchStep(ini, procName, Environment.TickCount64, DateTime.UtcNow,
+                                                TimeZoneInfo.Local, Application.StartupPath,
                                                 AddressOf UrlWatch.ReadForegroundUrlSafe,
                                                 AddressOf UrlWatch.PerformRedirect)
         If Not outcome.Performed Then Return
@@ -821,7 +821,7 @@ Public Class Form1
     ' A --urls hit keeps its exact target; a --sites hit goes to the static page beside the
     ' exe, and not at all when that page is missing. Never throws; failure = nothing done.
     Friend Function WatchStep(ByVal ini As IniFile, ByVal procName As String, ByVal nowTick As Long,
-                              ByVal nowWall As DateTime, ByVal exeFolder As String,
+                              ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo, ByVal exeFolder As String,
                               ByVal readUrl As UrlWatch.ForegroundUrlReader,
                               ByVal redirect As Func(Of String, Boolean)) As WatchOutcome
         Dim outcome As New WatchOutcome
@@ -836,9 +836,9 @@ Public Class Form1
                 target = hit.Target
             ElseIf hit.Kind = UrlWatch.WatchHitKind.Site Then
                 If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return outcome
-                line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowWall)
+                line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowUtc, zone)
                 target = UrlWatch.BlockPageTarget(exeFolder, hit.Host,
-                                                  Notifications.SiteUntilText(hit.Remaining, nowWall),
+                                                  Notifications.SiteUntilText(hit.Remaining, nowUtc, zone),
                                                   Notifications.SiteRemainingText(hit.Remaining))
             End If
             If target = "" OrElse redirect Is Nothing Then Return outcome

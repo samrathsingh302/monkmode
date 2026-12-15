@@ -31,7 +31,9 @@ public class SiteRedirectTests
 {
     private static readonly System.Globalization.CultureInfo CA = new("en-CA");
     private static readonly DateTime Mark = new(2026, 12, 15, 18, 46, 0);       // the HighWater mark
-    private static readonly DateTime Wall = new(2026, 12, 15, 18, 46, 0);       // the wall clock
+    // The wall clock, as UTC, shown in the UK zone (18:46 GMT in December) - never the machine's zone.
+    private static readonly DateTime NowUtc = new(2026, 12, 15, 18, 46, 0, DateTimeKind.Utc);
+    private static readonly TimeZoneInfo UK = TimeZoneInfo.FindSystemTimeZoneById("GMT Standard Time");
     private static readonly mm_notify.Simple3Des Enc = new("mm_textbox");
     private static readonly string HW = Mark.ToString(CA);
 
@@ -240,19 +242,42 @@ public class SiteRedirectTests
     public void TheLine_NamesTheHostTheEndAndWhatIsLeft()
     {
         Assert.Equal("instagram.com is blocked until 21:00 — 2 h 14 m left",
-            mm_notify.Notifications.SiteBlockedMessage("instagram.com", new TimeSpan(2, 14, 0), Wall));
+            mm_notify.Notifications.SiteBlockedMessage("instagram.com", new TimeSpan(2, 14, 0), NowUtc, UK));
         Assert.Equal("instagram.com is blocked",
-            mm_notify.Notifications.SiteBlockedMessage("instagram.com", null, Wall));
+            mm_notify.Notifications.SiteBlockedMessage("instagram.com", null, NowUtc, UK));
         Assert.Equal("instagram.com is blocked",
-            mm_notify.Notifications.SiteBlockedMessage("instagram.com", TimeSpan.Zero, Wall));
+            mm_notify.Notifications.SiteBlockedMessage("instagram.com", TimeSpan.Zero, NowUtc, UK));
         // An end on another day carries the day and date.
         Assert.Equal("reddit.com is blocked until Thu 17/12 09:00 — 1 d 14 h 14 m left",
-            mm_notify.Notifications.SiteBlockedMessage("reddit.com", new TimeSpan(1, 14, 14, 0), Wall));
+            mm_notify.Notifications.SiteBlockedMessage("reddit.com", new TimeSpan(1, 14, 14, 0), NowUtc, UK));
         Assert.Equal("reddit.com is blocked until 18:46 — <1 m left",
-            mm_notify.Notifications.SiteBlockedMessage("reddit.com", TimeSpan.FromSeconds(30), Wall));
+            mm_notify.Notifications.SiteBlockedMessage("reddit.com", TimeSpan.FromSeconds(30), NowUtc, UK));
         // A span past the calendar cannot throw; it drops the time.
         Assert.Equal("reddit.com is blocked",
-            mm_notify.Notifications.SiteBlockedMessage("reddit.com", TimeSpan.MaxValue, Wall));
+            mm_notify.Notifications.SiteBlockedMessage("reddit.com", TimeSpan.MaxValue, NowUtc, UK));
+    }
+
+    // The end is now + remaining added in UTC, then shown in the zone. Adding in local time was an
+    // hour wrong on a clock-change night.
+    [Fact]
+    public void TheShownEnd_IsHonestAcrossAClockChange()
+    {
+        // Spring forward, 28/03/2027: 00:30 GMT with 2 h left ends 02:30 UTC = 03:30 BST (not 02:30).
+        var spring = new DateTime(2027, 3, 28, 0, 30, 0, DateTimeKind.Utc);
+        Assert.Equal("03:30", mm_notify.Notifications.SiteUntilText(TimeSpan.FromHours(2), spring, UK));
+        Assert.Equal("instagram.com is blocked until 03:30 — 2 h left",
+            mm_notify.Notifications.SiteBlockedMessage("instagram.com", TimeSpan.FromHours(2), spring, UK));
+
+        // Autumn back, 25/10/2026: 00:30 BST (23:30 UTC the day before) with 2 h left ends
+        // 01:30 UTC = 01:30 GMT (not 02:30).
+        var autumn = new DateTime(2026, 10, 24, 23, 30, 0, DateTimeKind.Utc);
+        Assert.Equal("01:30", mm_notify.Notifications.SiteUntilText(TimeSpan.FromHours(2), autumn, UK));
+
+        // "Today" is the zone's date, not UTC's: 23:30 UTC on 24/10 is already 25/10 in the UK.
+        Assert.Equal("Mon 26/10 00:30",
+            mm_notify.Notifications.SiteUntilText(TimeSpan.FromHours(25), autumn, UK));
+
+        Assert.Equal("", mm_notify.Notifications.SiteUntilText(TimeSpan.FromHours(2), spring, null));
     }
 
     [Fact]
@@ -422,7 +447,7 @@ public class SiteRedirectTests
             var form = new mm_notify.Form1();
             var sent = new List<string>();
             var o = form.WatchStep(SitesConfig("instagram.com;reddit.com;", Mark.Add(new TimeSpan(2, 14, 0))),
-                "brave", 100_000, Wall, dir, () => "https://www.instagram.com/", t => { sent.Add(t); return true; });
+                "brave", 100_000, NowUtc, UK, dir, () => "https://www.instagram.com/", t => { sent.Add(t); return true; });
 
             var expected = new Uri(Path.Combine(dir, "blocked.html")).AbsoluteUri + "#h=instagram.com&u=21%3A00&r=2%20h%2014%20m";
             Assert.Equal(new[] { expected }, sent);
@@ -443,7 +468,7 @@ public class SiteRedirectTests
             var ini = SitesConfig("instagram.com;", Mark.AddHours(2));
             int redirects = 0;
             mm_notify.Form1.WatchOutcome Step(long tick) =>
-                form.WatchStep(ini, "chrome", tick, Wall, dir, () => "instagram.com", _ => { redirects++; return true; });
+                form.WatchStep(ini, "chrome", tick, NowUtc, UK, dir, () => "instagram.com", _ => { redirects++; return true; });
 
             Assert.NotEqual("", Step(100_000).Toast);
             Assert.False(Step(102_000).Performed);                     // inside the 5 s cooldown
@@ -469,7 +494,7 @@ public class SiteRedirectTests
             var sent = new List<string>();
             var url = "instagram.com/reels/1";
             mm_notify.Form1.WatchOutcome Step(long tick) =>
-                form.WatchStep(ini, "msedge", tick, Wall, dir, () => url, t => { sent.Add(t); return true; });
+                form.WatchStep(ini, "msedge", tick, NowUtc, UK, dir, () => url, t => { sent.Add(t); return true; });
 
             var first = Step(100_000);
             Assert.Equal("https://instagram.com/", first.Target);
@@ -490,15 +515,15 @@ public class SiteRedirectTests
         {
             var form = new mm_notify.Form1();
             var ini = SitesConfig("instagram.com;", Mark.AddHours(2));
-            var refused = form.WatchStep(ini, "brave", 100_000, Wall, dir, () => "instagram.com", _ => false);
+            var refused = form.WatchStep(ini, "brave", 100_000, NowUtc, UK, dir, () => "instagram.com", _ => false);
             Assert.False(refused.Performed);
             Assert.Equal("", refused.Toast);
-            var threw = form.WatchStep(ini, "brave", 200_000, Wall, dir, () => "instagram.com",
+            var threw = form.WatchStep(ini, "brave", 200_000, NowUtc, UK, dir, () => "instagram.com",
                 _ => throw new InvalidOperationException("uia died"));
             Assert.False(threw.Performed);
             Assert.Equal("", threw.Toast);
             // Neither took the toast latch: the next real redirect still toasts.
-            Assert.NotEqual("", form.WatchStep(ini, "brave", 300_000, Wall, dir, () => "instagram.com", _ => true).Toast);
+            Assert.NotEqual("", form.WatchStep(ini, "brave", 300_000, NowUtc, UK, dir, () => "instagram.com", _ => true).Toast);
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -512,10 +537,10 @@ public class SiteRedirectTests
             var form = new mm_notify.Form1();
             var ini = SitesConfig("instagram.com;", Mark.AddHours(2), "reddit.com/r/all");
             int calls = 0;
-            Assert.False(form.WatchStep(ini, "brave", 100_000, Wall, dir, () => "instagram.com", _ => { calls++; return true; }).Performed);
+            Assert.False(form.WatchStep(ini, "brave", 100_000, NowUtc, UK, dir, () => "instagram.com", _ => { calls++; return true; }).Performed);
             Assert.Equal(0, calls);
             // Not stamped: a --urls hit one beat later is not held back by the cooldown.
-            Assert.True(form.WatchStep(ini, "brave", 102_000, Wall, dir, () => "reddit.com/r/all", _ => { calls++; return true; }).Performed);
+            Assert.True(form.WatchStep(ini, "brave", 102_000, NowUtc, UK, dir, () => "reddit.com/r/all", _ => { calls++; return true; }).Performed);
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -524,8 +549,8 @@ public class SiteRedirectTests
     public void WatchStep_NeverThrows_OnANullConfigOrFolder()
     {
         var form = new mm_notify.Form1();
-        Assert.False(form.WatchStep(null, "brave", 100_000, Wall, @"C:\x", () => "instagram.com", _ => true).Performed);
-        Assert.False(form.WatchStep(SitesConfig("instagram.com;", Mark.AddHours(1)), "brave", 100_000, Wall, null,
+        Assert.False(form.WatchStep(null, "brave", 100_000, NowUtc, UK, @"C:\x", () => "instagram.com", _ => true).Performed);
+        Assert.False(form.WatchStep(SitesConfig("instagram.com;", Mark.AddHours(1)), "brave", 100_000, NowUtc, UK, null,
             () => "instagram.com", _ => true).Performed);
     }
 
