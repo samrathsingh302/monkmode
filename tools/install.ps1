@@ -125,11 +125,12 @@ $serviceName = 'MONKMODE'
 #
 # The MonkMode-ArmDoor task can ARM A BLOCK at any minute. A safety check that runs while a
 # door run is in flight can pass, and the run then arms a block before the destructive steps.
-# So, before the first safety check: disable the task, stop a running instance, and take
-# door\door.lock exclusively - every door run holds that lock for its whole run, so holding
-# it proves no run is in flight and none can start. The lock is held through the destructive
-# steps. A refusal or failure on the way out re-enables the task (try/finally), so a refusal
-# never leaves the door silently off.
+# So, before the first safety check: disable the task (no new run starts), then wait out a
+# run in flight - NEVER stop it: a run killed mid-arm leaves a half-armed block - by taking
+# door\door.lock exclusively. Every door run holds that lock for its whole run, so holding
+# it proves no run is in flight, and none can arm while it is held. The lock is held
+# through the destructive steps. A refusal or failure on the way out re-enables the task
+# (try/finally), so a refusal never leaves the door silently off.
 # ============================================================================
 
 $doorTask = 'MonkMode-ArmDoor'
@@ -168,17 +169,15 @@ function Open-DoorLock {
     return [IO.FileStream]::new($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 }
 
-# Disable and stop the task, then wait (bounded) until it is not Running and the lock is ours.
-# $Quiet carries what to undo: .Disabled (this script disabled the task) and .Lock (held).
+# Disable the task, then wait (bounded) until it is not Running and the lock is ours. A run in
+# flight is waited out, never stopped. $Quiet carries what to undo: .Disabled (this script
+# disabled the task - set BEFORE the call, so a throw inside it still re-enables) and .Lock.
 function Enter-DoorQuiet {
     param($Quiet, [string]$DoorDir, [int]$TimeoutSeconds = 60)
     $task = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
-    if ($null -ne $task) {
-        if ($task.State -ne 'Disabled') {
-            Disable-ScheduledTask -TaskName $doorTask | Out-Null
-            $Quiet.Disabled = $true
-        }
-        Stop-ScheduledTask -TaskName $doorTask
+    if (($null -ne $task) -and ($task.State -ne 'Disabled')) {
+        $Quiet.Disabled = $true
+        Disable-ScheduledTask -TaskName $doorTask | Out-Null
     }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ($true) {
