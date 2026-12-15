@@ -1,0 +1,495 @@
+'    Copyright (C) 2026 Samrath Singh
+'
+'    This file is part of MonkMode, a fork of Cold Turkey.
+'    Source: https://github.com/samrathsingh302/monkmode
+'
+'    This program is free software: you can redistribute it and/or modify
+'    it under the terms of the GNU General Public License as published by
+'    the Free Software Foundation, either version 3 of the License, or
+'    (at your option) any later version.
+'
+'    This program is distributed in the hope that it will be useful,
+'    but WITHOUT ANY WARRANTY; without even the implied warranty of
+'    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+'    GNU General Public License for more details.
+'
+'    You should have received a copy of the GNU General Public License
+'    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+'    MonkMode - the arm door (15/12/2026, verified batch "arm door + block page", fix A).
+'
+'    `monkmode door` (no arguments) is run every minute as LocalSystem by the MonkMode-ArmDoor
+'    scheduled task (tools\install.ps1). It reads arm REQUESTS a standard user left in
+'    <install dir>\door\inbox\ and arms each valid one exactly as
+'        monkmode block --sites <domains, comma-joined, table order> --until <end>
+'    would, so a block can be armed without a UAC prompt. The door ONLY ADDS: it reaches no
+'    other verb, flag or argument, and nothing in a request is ever a path, a flag or a number
+'    the door passes on - a request names site names from the frozen table below and an end.
+'
+'    Request: inbox\<16 lower-case hex>.req, ASCII, <= 256 bytes, ONE line ending in \n (\r\n
+'    accepted):  v1 <site name>[ <site name>...] <YYYY-MM-DDTHH:MM>   (single spaces).
+'    Validation is a port of ~\.claude\hooks\monk-arm.js plan() (:68-92) and its table
+'    (:28-36): 1-6 distinct known names, the end a real local date and time, at least 2 minutes
+'    and at most 7 days ahead of the door's own clock.
+'    Result: outbox\<id>.txt, one line - `armed <end>` | `refused <short reason>` | `failed <exit code>`.
+'    The product's output for the arm (the one-time unlock code included) goes NOWHERE: the
+'    console is swapped for TextWriter.Null around the arm, and only the exit code is kept.
+'
+'    Everything that can touch the disk is confined to the door root it is given, and to the
+'    entries it enumerates there itself: a link is deleted as the link, never followed, never
+'    recursed; a door root, inbox or outbox that is itself a link is not used at all.
+
+Option Explicit On
+Option Strict Off
+
+Imports System.Globalization
+Imports System.IO
+Imports System.Text
+Imports System.Text.RegularExpressions
+
+Module ArmDoor
+
+    Friend Const DoorFolderName As String = "door"
+    Friend Const InboxName As String = "inbox"
+    Friend Const OutboxName As String = "outbox"
+    Friend Const LogName As String = "door.log"
+    Friend Const LockName As String = "door.lock"
+
+    Friend Const MaxRequestBytes As Integer = 256
+    Friend Const MaxRequestsPerRun As Integer = 4
+    Friend Const LogCapBytes As Long = 256 * 1024
+    Friend ReadOnly UnterminatedMaxAge As TimeSpan = TimeSpan.FromMinutes(10)
+    Friend ReadOnly ResultMaxAge As TimeSpan = TimeSpan.FromDays(1)
+
+    ' `door` given any argument: usage, this exit, nothing processed.
+    Friend Const ExitUsage As Integer = 1
+    ' The exit code a result records when door processing itself threw (Main's catch-all code).
+    Friend Const DoorErrorCode As Integer = 2
+
+    ' ---- the frozen site table: monk-arm.js:28-36, names, domains and order ----
+    Private ReadOnly SiteNames As String() = {"snapchat", "tiktok", "instagram", "reddit", "x", "youtube"}
+    Private ReadOnly SiteDomains As String()() = {
+        New String() {"snapchat.com", "snap.com"},
+        New String() {"tiktok.com", "vm.tiktok.com"},
+        New String() {"instagram.com"},
+        New String() {"reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "np.reddit.com", "redd.it", "i.redd.it"},
+        New String() {"x.com", "twitter.com"},
+        New String() {"youtube.com", "youtu.be"}
+    }
+
+    ' monk-arm.js:39-43. \z, never $: .NET's $ also matches before a final \n.
+    Private Const MaxWords As Integer = 7
+    Private ReadOnly MinAhead As TimeSpan = TimeSpan.FromMinutes(2)
+    Private ReadOnly MaxAhead As TimeSpan = TimeSpan.FromDays(7)
+    Private ReadOnly WordRx As New Regex("^[a-z0-9:T-]+\z", RegexOptions.CultureInvariant)
+    Private ReadOnly EndRx As New Regex("^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})\z", RegexOptions.CultureInvariant)
+    Private ReadOnly RequestNameRx As New Regex("^[0-9a-f]{16}\.req\z", RegexOptions.CultureInvariant)
+
+    Friend Function TableNames() As String()
+        Return CType(SiteNames.Clone(), String())
+    End Function
+
+    ' Nothing for a name outside the table.
+    Friend Function TableDomains(ByVal name As String) As String()
+        Dim i As Integer = Array.IndexOf(SiteNames, name)
+        If i < 0 Then Return Nothing
+        Return CType(SiteDomains(i).Clone(), String())
+    End Function
+
+    Friend Class DoorPlan
+        Public Ok As Boolean
+        Public Reason As String = ""
+        Public Names As String() = New String() {}
+        Public Domains As String() = New String() {}
+        Public EndWord As String = ""
+    End Class
+
+    Private Function Refuse(ByVal why As String) As DoorPlan
+        Return New DoorPlan With {.Ok = False, .Reason = why}
+    End Function
+
+    ' monk-arm.js endDate(): the end word as a local DateTime, or Nothing when it is no real date
+    ' and time (2026-02-30T10:00, 25:00, a time a clock change skips).
+    Private Function EndLocal(ByVal word As String, ByVal tz As TimeZoneInfo) As DateTime?
+        Dim m As Match = EndRx.Match(word)
+        If Not m.Success Then Return Nothing
+        Dim t As DateTime
+        Try
+            t = New DateTime(CInt(m.Groups(1).Value), CInt(m.Groups(2).Value), CInt(m.Groups(3).Value),
+                             CInt(m.Groups(4).Value), CInt(m.Groups(5).Value), 0, DateTimeKind.Unspecified)
+        Catch ex As ArgumentOutOfRangeException
+            Return Nothing
+        End Try
+        If tz.IsInvalidTime(t) Then Return Nothing
+        Return t
+    End Function
+
+    ' The local end as UTC. A fall-back hour that happens twice reads as its FIRST occurrence,
+    ' as JavaScript's Date does for monk-arm.js.
+    Private Function EndUtc(ByVal t As DateTime, ByVal tz As TimeZoneInfo) As DateTime
+        Dim offset As TimeSpan = tz.GetUtcOffset(t)
+        If tz.IsAmbiguousTime(t) Then
+            For Each o As TimeSpan In tz.GetAmbiguousTimeOffsets(t)
+                If o > offset Then offset = o
+            Next
+        End If
+        Return DateTime.SpecifyKind(t - offset, DateTimeKind.Utc)
+    End Function
+
+    ' monk-arm.js plan(), word for word. The refusal reasons never quote the request: the
+    ' result and the log are user-readable, and a request file is not trusted to be the user's own.
+    Friend Function PlanWords(ByVal words As String(), ByVal nowUtc As DateTime, ByVal tz As TimeZoneInfo) As DoorPlan
+        If words Is Nothing OrElse words.Length = 0 Then Return Refuse("no word was given")
+        If words.Length > MaxWords Then Return Refuse("more than " & MaxWords & " words")
+        For Each w As String In words
+            If w Is Nothing OrElse Not WordRx.IsMatch(w) Then Return Refuse("a word holds a character outside a-z 0-9 : T -")
+        Next
+        Dim last As String = words(words.Length - 1)
+        If Not EndRx.IsMatch(last) Then Return Refuse("the last word is not an end YYYY-MM-DDTHH:MM")
+        Dim names As New List(Of String)
+        For i As Integer = 0 To words.Length - 2
+            Dim w As String = words(i)
+            If EndRx.IsMatch(w) Then Return Refuse("a second end")
+            If Array.IndexOf(SiteNames, w) < 0 Then Return Refuse("an unknown site name")
+            If names.Contains(w) Then Return Refuse("a repeated site name")
+            names.Add(w)
+        Next
+        If names.Count = 0 Then Return Refuse("no site name")
+        Dim endAt As DateTime? = EndLocal(last, tz)
+        If Not endAt.HasValue Then Return Refuse("the end is no real date and time")
+        Dim ahead As TimeSpan = EndUtc(endAt.Value, tz) - DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc)
+        If ahead < MinAhead Then Return Refuse("the end is less than 2 minutes from now")
+        If ahead > MaxAhead Then Return Refuse("the end is more than 7 days from now")
+        Dim ordered As New List(Of String), domains As New List(Of String)
+        For i As Integer = 0 To SiteNames.Length - 1
+            If names.Contains(SiteNames(i)) Then
+                ordered.Add(SiteNames(i))
+                domains.AddRange(SiteDomains(i))
+            End If
+        Next
+        Return New DoorPlan With {.Ok = True, .Names = ordered.ToArray(), .Domains = domains.ToArray(), .EndWord = last}
+    End Function
+
+    ' A request line (its line end already removed): "v1 " then plan()'s words, single spaces.
+    Friend Function PlanRequestLine(ByVal line As String, ByVal nowUtc As DateTime, ByVal tz As TimeZoneInfo) As DoorPlan
+        If line Is Nothing OrElse line.IndexOf(ControlChars.Cr) >= 0 OrElse line.IndexOf(ControlChars.Lf) >= 0 Then Return Refuse("not one line")
+        Dim tokens As String() = line.Split(" "c)
+        If tokens(0) <> "v1" Then Return Refuse("not a v1 request")
+        Dim words(tokens.Length - 2) As String
+        Array.Copy(tokens, 1, words, 0, tokens.Length - 1)
+        Return PlanWords(words, nowUtc, tz)
+    End Function
+
+    ' The ONE command line a request can reach.
+    Friend Function BlockArgsFor(ByVal p As DoorPlan) As String()
+        Return New String() {"block", "--sites", String.Join(",", p.Domains), "--until", p.EndWord}
+    End Function
+
+    ' ---- inbox entries ----
+
+    Friend Enum EntryKind
+        Request
+        NotPlain
+        WrongName
+        Oversize
+    End Enum
+
+    ' From the enumeration's own data: a directory or any reparse point (junction, symlink) is
+    ' never opened; a wrong name or an oversize file is never read.
+    Friend Function ClassifyEntry(ByVal name As String, ByVal attrs As FileAttributes, ByVal length As Long) As EntryKind
+        If (attrs And (FileAttributes.ReparsePoint Or FileAttributes.Directory)) <> 0 Then Return EntryKind.NotPlain
+        If name Is Nothing OrElse Not RequestNameRx.IsMatch(name) Then Return EntryKind.WrongName
+        If length > MaxRequestBytes Then Return EntryKind.Oversize
+        Return EntryKind.Request
+    End Function
+
+    Friend Enum ContentKind
+        Line
+        Oversize
+        NotAscii
+        Unterminated
+    End Enum
+
+    ' The bytes read (at most MaxRequestBytes + 1). `line` is the text before the final \n
+    ' (and a \r before it) when the result is Line.
+    Friend Function ClassifyContent(ByVal bytes As Byte(), ByRef line As String) As ContentKind
+        line = ""
+        If bytes.Length > MaxRequestBytes Then Return ContentKind.Oversize
+        For Each b As Byte In bytes
+            If b > &H7F Then Return ContentKind.NotAscii
+        Next
+        If bytes.Length = 0 OrElse bytes(bytes.Length - 1) <> 10 Then Return ContentKind.Unterminated
+        Dim n As Integer = bytes.Length - 1
+        If n > 0 AndAlso bytes(n - 1) = 13 Then n -= 1
+        line = Encoding.ASCII.GetString(bytes, 0, n)
+        Return ContentKind.Line
+    End Function
+
+    ' ---- the verb ----
+
+    ' args: the whole command line, verb included. Returns ExitUsage when anything follows the
+    ' verb (nothing is processed), else 0: every failure inside is logged and kept per request.
+    Friend Function Run(ByVal args As String(), ByVal doorRoot As String, ByVal clockUtc As Func(Of DateTime),
+                        ByVal tz As TimeZoneInfo, ByVal arm As Func(Of String(), Integer)) As Integer
+        If args Is Nothing OrElse args.Length <> 1 Then Return ExitUsage
+        Try
+            Dim inbox As String = Path.Combine(doorRoot, InboxName)
+            If Not Directory.Exists(inbox) Then Return 0
+            If IsLink(doorRoot) Then Return 0
+            ' One door at a time (the task allows one instance; an admin's hand-run is the other).
+            ' A file in the admin-only door folder, not a Global\ name a standard user could squat.
+            Using lockStream As New FileStream(Path.Combine(doorRoot, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                ProcessDoor(doorRoot, clockUtc, tz, arm)
+            End Using
+        Catch
+            ' Another door holds the lock, or the root vanished: nothing armed, nothing lost.
+        End Try
+        Return 0
+    End Function
+
+    Private Function IsLink(ByVal path As String) As Boolean
+        Return (File.GetAttributes(path) And FileAttributes.ReparsePoint) <> 0
+    End Function
+
+    Private Sub ProcessDoor(ByVal doorRoot As String, ByVal clockUtc As Func(Of DateTime),
+                            ByVal tz As TimeZoneInfo, ByVal arm As Func(Of String(), Integer))
+        Dim logPath As String = Path.Combine(doorRoot, LogName)
+        Dim inbox As String = Path.Combine(doorRoot, InboxName)
+        If IsLink(inbox) Then
+            Log(logPath, clockUtc(), "inbox is a link - nothing read, nothing deleted")
+            Return
+        End If
+
+        Dim outbox As String = Path.Combine(doorRoot, OutboxName)
+        Dim outboxUsable As Boolean = False
+        Try
+            If Not Directory.Exists(outbox) Then Directory.CreateDirectory(outbox)
+            outboxUsable = Not IsLink(outbox)
+            If outboxUsable Then PruneOutbox(outbox, clockUtc()) Else Log(logPath, clockUtc(), "outbox is a link - no results written")
+        Catch ex As Exception
+            Log(logPath, clockUtc(), "outbox unusable (" & ex.GetType().Name & ")")
+            outboxUsable = False
+        End Try
+
+        Dim requests As New List(Of FileInfo)
+        For Each e As FileSystemInfo In New DirectoryInfo(inbox).GetFileSystemInfos()
+            Try
+                Dim length As Long = If(TypeOf e Is FileInfo, DirectCast(e, FileInfo).Length, 0L)
+                Select Case ClassifyEntry(e.Name, e.Attributes, length)
+                    Case EntryKind.Request : requests.Add(DirectCast(e, FileInfo))
+                    Case EntryKind.NotPlain : DeleteEntry(e, logPath, clockUtc(), "not a plain file")
+                    Case EntryKind.WrongName : DeleteEntry(e, logPath, clockUtc(), "wrong name")
+                    Case EntryKind.Oversize : DeleteEntry(e, logPath, clockUtc(), "over " & MaxRequestBytes & " bytes")
+                End Select
+            Catch ex As Exception
+                Log(logPath, clockUtc(), SafeName(e.Name) & " skipped (" & ex.GetType().Name & ")")
+            End Try
+        Next
+
+        ' Oldest first; at most MaxRequestsPerRun answered per run.
+        requests.Sort(Function(a, b)
+                          Dim c As Integer = a.CreationTimeUtc.CompareTo(b.CreationTimeUtc)
+                          If c <> 0 Then Return c
+                          Return String.CompareOrdinal(a.Name, b.Name)
+                      End Function)
+        Dim answered As Integer = 0
+        For Each f As FileInfo In requests
+            If answered >= MaxRequestsPerRun Then Exit For
+            If HandleRequest(f, outbox, outboxUsable, logPath, clockUtc, tz, arm) Then answered += 1
+        Next
+    End Sub
+
+    ' True when the request was consumed and answered (it counts toward MaxRequestsPerRun).
+    Private Function HandleRequest(ByVal f As FileInfo, ByVal outbox As String, ByVal outboxUsable As Boolean,
+                                   ByVal logPath As String, ByVal clockUtc As Func(Of DateTime),
+                                   ByVal tz As TimeZoneInfo, ByVal arm As Func(Of String(), Integer)) As Boolean
+        Dim id As String = f.Name.Substring(0, 16)
+        Dim bytes As Byte()
+        Try
+            ' FileShare.Read only: while this handle is open the name cannot be deleted, renamed
+            ' or rewritten, so the entry checked below is the entry read.
+            Using fs As New FileStream(f.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.None)
+                If (File.GetAttributes(f.FullName) And (FileAttributes.ReparsePoint Or FileAttributes.Directory)) <> 0 Then
+                    bytes = Nothing
+                Else
+                    Dim buf(MaxRequestBytes) As Byte
+                    Dim total As Integer = 0
+                    Do
+                        Dim n As Integer = fs.Read(buf, total, buf.Length - total)
+                        If n <= 0 Then Exit Do
+                        total += n
+                    Loop While total < buf.Length
+                    ReDim Preserve buf(total - 1)
+                    bytes = buf
+                End If
+            End Using
+        Catch ex As Exception
+            ' Still being written, or unreadable: left for a later run, deleted once stale.
+            If IsStale(f, clockUtc()) Then
+                DeleteEntry(f, logPath, clockUtc(), "unreadable for over " & UnterminatedMaxAge.TotalMinutes & " minutes")
+            End If
+            Return False
+        End Try
+
+        If bytes Is Nothing Then
+            DeleteEntry(f, logPath, clockUtc(), "not a plain file")
+            Return False
+        End If
+        Dim line As String = ""
+        Select Case ClassifyContent(bytes, line)
+            Case ContentKind.Oversize
+                DeleteEntry(f, logPath, clockUtc(), "over " & MaxRequestBytes & " bytes")
+                Return False
+            Case ContentKind.NotAscii
+                DeleteEntry(f, logPath, clockUtc(), "not ASCII")
+                Return False
+            Case ContentKind.Unterminated
+                If IsStale(f, clockUtc()) Then DeleteEntry(f, logPath, clockUtc(), "no line end after " & UnterminatedMaxAge.TotalMinutes & " minutes")
+                Return False
+        End Select
+
+        ' Consumed BEFORE it is acted on: a request is answered at most once.
+        Try
+            File.Delete(f.FullName)
+        Catch ex As Exception
+            Log(logPath, clockUtc(), id & " could not be removed (" & ex.GetType().Name & ") - not acted on")
+            Return False
+        End Try
+
+        Dim result As String
+        Try
+            If outboxUsable AndAlso File.Exists(Path.Combine(outbox, id & ".txt")) Then
+                result = "refused id already used"
+            Else
+                Dim p As DoorPlan = PlanRequestLine(line, clockUtc(), tz)
+                If Not p.Ok Then
+                    result = "refused " & p.Reason
+                Else
+                    Dim code As Integer = ArmSilently(arm, BlockArgsFor(p))
+                    result = If(code = 0, "armed " & p.EndWord, "failed " & code)
+                End If
+            End If
+        Catch ex As Exception
+            result = "failed " & DoorErrorCode
+        End Try
+
+        If outboxUsable Then
+            Try
+                WriteResult(outbox, id, result)
+            Catch ex As Exception
+                Log(logPath, clockUtc(), id & " result not written (" & ex.GetType().Name & ")")
+            End Try
+        End If
+        Log(logPath, clockUtc(), id & " " & result)
+        Return True
+    End Function
+
+    ' The arm's stdout and stderr go nowhere - the one-time unlock code included.
+    Private Function ArmSilently(ByVal arm As Func(Of String(), Integer), ByVal args As String()) As Integer
+        Dim oldOut As TextWriter = Console.Out
+        Dim oldErr As TextWriter = Console.Error
+        Console.SetOut(TextWriter.Null)
+        Console.SetError(TextWriter.Null)
+        Try
+            Return arm(args)
+        Finally
+            Console.SetOut(oldOut)
+            Console.SetError(oldErr)
+        End Try
+    End Function
+
+    ' The production arm: the CLI's own `block` path, the exact arguments BlockArgsFor built.
+    Friend Function ArmThroughBlock(ByVal args As String()) As Integer
+        Return Program.Main(args)
+    End Function
+
+    Private Function IsStale(ByVal f As FileSystemInfo, ByVal nowUtc As DateTime) As Boolean
+        f.Refresh()
+        Dim age As TimeSpan = nowUtc - f.LastWriteTimeUtc
+        ' A write time far in the future is a planted one: it would otherwise never age out.
+        Return age > UnterminatedMaxAge OrElse age < -UnterminatedMaxAge
+    End Function
+
+    ' The entry itself only: a junction or a directory link is removed as the link, a directory
+    ' is never recursed (a non-empty one stays, logged), a file link is removed as the link.
+    Private Sub DeleteEntry(ByVal e As FileSystemInfo, ByVal logPath As String, ByVal nowUtc As DateTime, ByVal why As String)
+        Try
+            If (e.Attributes And FileAttributes.Directory) <> 0 Then
+                Directory.Delete(e.FullName, False)
+            Else
+                File.Delete(e.FullName)
+            End If
+            Log(logPath, nowUtc, SafeName(e.Name) & " deleted: " & why)
+        Catch ex As Exception
+            Log(logPath, nowUtc, SafeName(e.Name) & " not deleted (" & ex.GetType().Name & "): " & why)
+        End Try
+    End Sub
+
+    Private Sub PruneOutbox(ByVal outbox As String, ByVal nowUtc As DateTime)
+        For Each e As FileSystemInfo In New DirectoryInfo(outbox).GetFileSystemInfos()
+            Try
+                If (e.Attributes And (FileAttributes.ReparsePoint Or FileAttributes.Directory)) = 0 AndAlso
+                   nowUtc - e.LastWriteTimeUtc > ResultMaxAge Then
+                    File.Delete(e.FullName)
+                End If
+            Catch
+            End Try
+        Next
+    End Sub
+
+    ' Written whole, then moved into place: a reader never sees half a line.
+    Private Sub WriteResult(ByVal outbox As String, ByVal id As String, ByVal result As String)
+        Dim tmp As String = Path.Combine(outbox, id & ".tmp")
+        File.WriteAllText(tmp, result & vbLf, Encoding.ASCII)
+        File.Move(tmp, Path.Combine(outbox, id & ".txt"), True)
+    End Sub
+
+    Private Sub Log(ByVal logPath As String, ByVal nowUtc As DateTime, ByVal text As String)
+        Try
+            Dim info As New FileInfo(logPath)
+            If info.Exists AndAlso info.Length >= LogCapBytes Then File.Move(logPath, logPath & ".1", True)
+            File.AppendAllText(logPath, nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) & " " & text & vbCrLf, Encoding.ASCII)
+        Catch
+        End Try
+    End Sub
+
+    ' An entry name as the log may show it: printable, short, never the raw text.
+    Friend Function SafeName(ByVal name As String) As String
+        Dim sb As New StringBuilder
+        For Each ch As Char In If(name, "")
+            If sb.Length >= 40 Then
+                sb.Append("...")
+                Exit For
+            End If
+            If (ch >= "a"c AndAlso ch <= "z"c) OrElse (ch >= "A"c AndAlso ch <= "Z"c) OrElse (ch >= "0"c AndAlso ch <= "9"c) OrElse ch = "."c OrElse ch = "-"c OrElse ch = "_"c Then
+                sb.Append(ch)
+            Else
+                sb.Append("?"c)
+            End If
+        Next
+        Return sb.ToString()
+    End Function
+
+    ' ---- the session-0 seam for Blocker.RegisterAndLaunchNotifier ----
+    '
+    ' The door arms as LocalSystem, in session 0. A notifier started there would win the
+    ' Global\MonkMode_notify_single_instance mutex and count as "running" to the guardian
+    ' (MM_guard Guardian.ShouldRelaunchNotifier, :272-276), so the guardian would never launch
+    ' the one the user can see. In session 0 the CLI therefore writes no HKCU Run value and
+    ' starts no notifier; the guardian launches it into the user's session within its tick.
+    Friend Function NotifierMayLaunchFromSession(ByVal sessionId As Integer) As Boolean
+        Return sessionId <> 0
+    End Function
+
+    ' -1 when it cannot be read, which keeps the launch exactly as it was before the door.
+    Friend Function CurrentSessionId() As Integer
+        Try
+            Using p As Process = Process.GetCurrentProcess()
+                Return p.SessionId
+            End Using
+        Catch
+            Return -1
+        End Try
+    End Function
+
+End Module

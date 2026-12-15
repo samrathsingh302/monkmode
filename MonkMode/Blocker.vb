@@ -2433,6 +2433,11 @@ Module Blocker
         ' fresh spawn loses D4c's single-instance claim to the orphan and stands down.
         ' Best-effort and bounded; never fails the arm.
         KillLeftoverNotifiers(killLeftovers)
+        ' The arm door (15/12/2026): an arm from session 0 (the door's LocalSystem task) writes
+        ' no HKCU Run value and starts no notifier - one started there would take the Global\
+        ' single-instance claim and the guardian would never launch the user's own. The
+        ' guardian launches it into the user's session instead (ArmDoor.NotifierMayLaunchFromSession).
+        If Not ArmDoor.NotifierMayLaunchFromSession(ArmDoor.CurrentSessionId()) Then Return
         Try
             Using rk As RegistryKey = Registry.CurrentUser.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Run", True)
                 If rk IsNot Nothing Then rk.SetValue(RunValueName, notifier)

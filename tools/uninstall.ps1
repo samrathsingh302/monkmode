@@ -53,6 +53,9 @@
 #   - The MONKMODE service registration IF it is present and STOPPED ('sc delete' on a
 #     stopped service only - the idle-leftover case, RUNBOOK 3.1). A running service is
 #     never touched (signal 1 would have refused).
+#   - The arm door (15/12/2026): the MonkMode-ArmDoor scheduled task, then the door\ folder
+#     (inbox, outbox, log). Removed link-safe: a junction or link inside it is deleted as the
+#     link, never followed.
 #   - The install dir (C:\Program Files\MonkMode by default, or -InstallDir).
 #   - The MonkMode entry on the MACHINE PATH (idempotent, same normaliser as install.ps1).
 #   - The CURRENT user's notifier autorun (HKCU Run value 'MonkMode_notify',
@@ -290,6 +293,50 @@ if (-not $decision.Proceed) {
     throw "REFUSING to uninstall. $($decision.Reason)"
 }
 Write-Host "$($decision.Reason) Proceeding." -ForegroundColor Green
+Write-Host ""
+
+# ---- 4a. Remove the arm door: the MonkMode-ArmDoor task, then door\ ------------
+# 15/12/2026 (verified batch "arm door + block page", fix A). Only past the fail-closed gate
+# above, like every other removal here. The task goes first, so no door run starts while its
+# folder is being removed.
+#
+# door\ is removed by Remove-DoorTree, NOT Remove-Item -Recurse: Windows PowerShell 5.1's
+# recursive delete can walk into a junction and delete what it points at. Here a reparse
+# point is deleted as the link itself and never entered.
+function Remove-DoorTree {
+    param([string]$Dir)
+    foreach ($child in (Get-ChildItem -LiteralPath $Dir -Force)) {
+        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($child.PSIsContainer) { [IO.Directory]::Delete($child.FullName, $false) }
+            else { [IO.File]::Delete($child.FullName) }
+        } elseif ($child.PSIsContainer) {
+            Remove-DoorTree $child.FullName
+        } else {
+            Remove-Item -LiteralPath $child.FullName -Force
+        }
+    }
+    [IO.Directory]::Delete($Dir, $false)
+}
+
+$doorTask = 'MonkMode-ArmDoor'
+if (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $doorTask -Confirm:$false
+    Write-Host "Removed the $doorTask scheduled task."
+} else {
+    Write-Host "No $doorTask scheduled task to remove."
+}
+if ($null -ne $resolvedInstall) {
+    $doorDir = Join-Path $resolvedInstall 'door'
+    if (Test-Path -LiteralPath $doorDir) {
+        $doorItem = Get-Item -LiteralPath $doorDir -Force
+        if ($doorItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            [IO.Directory]::Delete($doorDir, $false)
+        } else {
+            Remove-DoorTree $doorDir
+        }
+        Write-Host "Removed the arm door folder '$doorDir'."
+    }
+}
 Write-Host ""
 
 # ---- 5. Delete the service registration IF present and STOPPED ----------------

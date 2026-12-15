@@ -32,6 +32,10 @@
 #      the install dir's own and a fresh install starts clean (F72).
 #   4a. If -InstallDir pointed somewhere OUTSIDE Program Files, stamps the admin-only write
 #      ACL on it by hand (F32) - see "WHY PROGRAM FILES" below for what that ACL is for.
+#   4c. Creates the ARM DOOR (15/12/2026): door\, door\inbox, door\outbox under the install
+#      dir with their own ACLs, and registers the MonkMode-ArmDoor scheduled task (LocalSystem,
+#      at startup and every minute) that runs `monkmode door` while a request waits. A standard
+#      user can then ADD a block without a UAC prompt; nothing it can write lifts or shortens one.
 #   5. Adds C:\Program Files\MonkMode\ to the MACHINE PATH, idempotently (no duplicate
 #      entries on re-run).
 #
@@ -346,6 +350,99 @@ try {
     Write-Host "Granted BUILTIN\Users : Modify on $statsDir (the notifier is not elevated)."
 } catch {
     Write-Host "WARNING: could not set the Users:Modify ACE on $statsDir - MonkMode will still block; only the counters may not record. ($_)" -ForegroundColor Yellow
+}
+
+# ---- 4c. The arm door: door\, door\inbox, door\outbox and the MonkMode-ArmDoor task ----
+# 15/12/2026 (verified batch "arm door + block page", fix A). A standard user drops a one-line
+# request (`v1 <site names> <end>`) into door\inbox; the task runs `monkmode door` as
+# LocalSystem every minute, which validates it against its own frozen table and arms it as a
+# plain `block --sites ... --until ...` (MonkMode\ArmDoor.vb). The door only ADDS a block.
+#
+# Under the install dir, never under %ProgramData%\MonkMode (Users:Modify, step 4b): the parent
+# is admin-write only, so a standard user cannot swap these folders for a junction. The ACLs,
+# each with inheritance broken and built from empty (the 4a pattern):
+#   door\    SYSTEM + Administrators full; Users read (door.log lives here).
+#   inbox\   SYSTEM + Administrators full; Users may list the folder and create files in it,
+#            this folder only - no subfolders, no delete, no change to anyone's file or the folder.
+#   outbox\  SYSTEM + Administrators full; Users read.
+# A folder that already exists as a reparse point refuses the install; one with an owner other
+# than SYSTEM or Administrators has its owner reset to Administrators before the ACL is stamped.
+#
+# A FAILURE HERE IS FATAL, like 4a: the installer stops before the PATH edit.
+$doorDir   = Join-Path $installFull 'door'
+$inboxDir  = Join-Path $doorDir 'inbox'
+$outboxDir = Join-Path $doorDir 'outbox'
+$doorTask  = 'MonkMode-ArmDoor'
+try {
+    # Well-known SIDs, not names (localised on a non-English Windows).
+    $systemSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminsSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $usersSid = New-Object Security.Principal.SecurityIdentifier(
+        [Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+    $tree = 'ObjectInherit,ContainerInherit'
+
+    # In order: door\ is checked before anything is created inside it.
+    foreach ($d in @($doorDir, $inboxDir, $outboxDir)) {
+        if (Test-Path -LiteralPath $d) {
+            $item = Get-Item -LiteralPath $d -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "'$d' already exists as a reparse point (a junction or link) - refusing to use it."
+            }
+            if (-not $item.PSIsContainer) {
+                throw "'$d' already exists and is not a folder."
+            }
+            $owner = (Get-Acl -LiteralPath $d).GetOwner([Security.Principal.SecurityIdentifier])
+            if (($owner -ne $systemSid) -and ($owner -ne $adminsSid)) {
+                $ownerAcl = Get-Acl -LiteralPath $d
+                $ownerAcl.SetOwner($adminsSid)
+                Set-Acl -LiteralPath $d -AclObject $ownerAcl
+                Write-Host "  '$d' was owned by $owner - owner reset to Administrators." -ForegroundColor Yellow
+            }
+        } else {
+            New-Item -ItemType Directory -Path $d | Out-Null
+        }
+
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $systemSid, 'FullControl', $tree, 'None', 'Allow')))
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            $adminsSid, 'FullControl', $tree, 'None', 'Allow')))
+        if ($d -eq $inboxDir) {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                $usersSid, 'ListDirectory, CreateFiles', 'None', 'None', 'Allow')))
+        } else {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+                $usersSid, 'ReadAndExecute', $tree, 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $d -AclObject $acl
+    }
+    Write-Host "Arm door folders ready: $doorDir (inbox: Users list + create files only; outbox and log: Users read)."
+
+    # The task. LocalSystem, highest; at startup AND from now, then every minute, indefinitely
+    # (the startup trigger covers later boots, the one-off trigger this one - no reboot needed).
+    # One instance at a time; runs on battery. cmd.exe by its full path, never PATH; the
+    # `if exist` keeps monkmode.exe unstarted while the inbox holds no request.
+    $cmdExe   = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $doorExe  = Join-Path $installFull 'monkmode.exe'
+    $doorArgs = "/d /c if exist ""$inboxDir\*.req"" ""$doorExe"" door"
+    $doorAction = New-ScheduledTaskAction -Execute $cmdExe -Argument $doorArgs -WorkingDirectory $installFull
+    $everyMinute = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    $atStartup = New-ScheduledTaskTrigger -AtStartup
+    $atStartup.Repetition = $everyMinute.Repetition
+    $doorPrincipal = New-ScheduledTaskPrincipal -UserId $systemSid.Value -LogonType ServiceAccount -RunLevel Highest
+    $doorSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $doorTask -Action $doorAction -Trigger @($atStartup, $everyMinute) `
+        -Principal $doorPrincipal -Settings $doorSettings -Force | Out-Null
+    if (-not (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue)) {
+        throw "the task '$doorTask' is not registered after Register-ScheduledTask."
+    }
+    Write-Host "Registered the $doorTask task (LocalSystem, at startup and every minute): $cmdExe $doorArgs"
+} catch {
+    throw ("The arm door step failed ($_). The payload has been copied but the door is NOT set up. " +
+           "The installer has stopped BEFORE the PATH edit. Nothing about any block has changed; fix the cause and re-run.")
 }
 
 # ---- 5. Add the install dir to the MACHINE PATH, idempotently ----------------
