@@ -87,6 +87,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Batch 15/12/2026 fix B: the static sites block page, shipped beside mm_notify.exe
+         (build output, publish output, so build-dist.ps1 carries it into dist\). -->
+    <None Remove="blocked.html" />
+    <Content Include="blocked.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup>
     <Import Include="Microsoft.VisualBasic" />
     <Import Include="System" />
     <Import Include="System.Collections" />

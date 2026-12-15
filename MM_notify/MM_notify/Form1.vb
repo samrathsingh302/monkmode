@@ -778,23 +778,115 @@ Public Class Form1
         ' purely the cost saving it looks like.
         Dim procName As String = UrlWatch.ForegroundProcessNameSafe()
         If Not UrlWatch.IsWatchedBrowser(procName) Then Return
-        Dim patterns As List(Of String) = ActiveUrlPatterns()
-        If patterns.Count = 0 Then Return
-        Dim nowTick As Long = Environment.TickCount64
-        Dim target As String = UrlWatch.TickTarget(procName, patterns,
-                                                   System.Threading.Interlocked.Read(urlLastActionTick), nowTick)
-        If target Is Nothing OrElse target.Length = 0 Then Return
-        ' Stamped BEFORE the attempt: the cooldown bounds ATTEMPTS, so a browser that keeps
-        ' refusing the SetValue is retried once per 5s, not on every 2s beat.
-        '
-        ' F33 note: since a hung pass can now be taken over, a very late pass may stamp an OLD
-        ' tick over a newer one. The consequence is one extra nudge sooner than the cooldown
-        ' asked for - the widening direction, and bounded by the 5s cooldown either way. The
-        ' redirect it would then attempt is separately refused unless the foreground window is
-        ' still the exact window that pass read from (UrlWatch.MayRedirectToWindow).
-        System.Threading.Interlocked.Exchange(urlLastActionTick, nowTick)
-        If UrlWatch.PerformRedirect(target) Then RecordRedirect(target)
+        ' The armed slots, re-read from disk each pass (the CLI is their only writer, and a
+        ' slot armed after this notifier launched must be watched within one beat). An
+        ' unreadable config means no redirect, never a redirect against a stale set.
+        Dim ini As New IniFile
+        Try
+            ini.Load(IniPath())
+        Catch ex As Exception
+            Return
+        End Try
+        Dim outcome As WatchOutcome = WatchStep(ini, procName, Environment.TickCount64, DateTime.Now,
+                                                Application.StartupPath,
+                                                AddressOf UrlWatch.ReadForegroundUrlSafe,
+                                                AddressOf UrlWatch.PerformRedirect)
+        If Not outcome.Performed Then Return
+        RecordRedirect(outcome.Target)
+        ' Batch 15/12 fix B: the toast is handed to the UI thread (the balloon fallback
+        ' touches the tray icon). A form with no handle yet throws here; swallowed.
+        If outcome.Toast <> "" Then
+            Try
+                Me.BeginInvoke(New Action(Of String)(AddressOf ShowToast), outcome.Toast)
+            Catch ex As Exception
+            End Try
+        End If
     End Sub
+
+    ' What one watch step did: Performed only when a redirect actually happened; Toast is
+    ' the line to show for a --sites hit whose host was not latched, else "".
+    Friend Class WatchOutcome
+        Public Performed As Boolean = False
+        Public Target As String = ""
+        Public Toast As String = ""
+    End Class
+
+    ' Batch 15/12 fix B: per-host toast latch for the --sites block page.
+    Private ReadOnly siteToastLatch As New UrlWatch.HostLatch(UrlWatch.SiteToastLatchMs)
+
+    ' One watch step over a loaded config: decide (UrlWatch.TickDecide), build the target,
+    ' stamp the shared P60 cooldown, redirect, and pick the toast. The reader and the
+    ' redirector are parameters (production: UrlWatch.ReadForegroundUrlSafe and
+    ' UrlWatch.PerformRedirect) so the tests drive the real step with no global hook.
+    ' A --urls hit keeps its exact target; a --sites hit goes to the static page beside the
+    ' exe, and not at all when that page is missing. Never throws; failure = nothing done.
+    Friend Function WatchStep(ByVal ini As IniFile, ByVal procName As String, ByVal nowTick As Long,
+                              ByVal nowWall As DateTime, ByVal exeFolder As String,
+                              ByVal readUrl As UrlWatch.ForegroundUrlReader,
+                              ByVal redirect As Func(Of String, Boolean)) As WatchOutcome
+        Dim outcome As New WatchOutcome
+        Try
+            Dim hit As UrlWatch.WatchHit = UrlWatch.TickDecide(procName, RawSlotUrlPatterns(ini), RawSiteSlots(ini),
+                                                               HighWaterMark(ini),
+                                                               System.Threading.Interlocked.Read(urlLastActionTick),
+                                                               nowTick, readUrl)
+            Dim target As String = ""
+            Dim line As String = ""
+            If hit.Kind = UrlWatch.WatchHitKind.Url Then
+                target = hit.Target
+            ElseIf hit.Kind = UrlWatch.WatchHitKind.Site Then
+                If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return outcome
+                line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowWall)
+                target = UrlWatch.BlockPageTarget(exeFolder, hit.Host,
+                                                  Notifications.SiteUntilText(hit.Remaining, nowWall),
+                                                  Notifications.SiteRemainingText(hit.Remaining))
+            End If
+            If target = "" OrElse redirect Is Nothing Then Return outcome
+            ' Stamped BEFORE the attempt: the cooldown bounds ATTEMPTS, so a browser that keeps
+            ' refusing the SetValue is retried once per 5s, not on every 2s beat.
+            '
+            ' F33 note: since a hung pass can now be taken over, a very late pass may stamp an OLD
+            ' tick over a newer one. The consequence is one extra nudge sooner than the cooldown
+            ' asked for - the widening direction, and bounded by the 5s cooldown either way. The
+            ' redirect it would then attempt is separately refused unless the foreground window is
+            ' still the exact window that pass read from (UrlWatch.MayRedirectToWindow).
+            System.Threading.Interlocked.Exchange(urlLastActionTick, nowTick)
+            If Not redirect(target) Then Return outcome
+            outcome.Performed = True
+            outcome.Target = target
+            If hit.Kind = UrlWatch.WatchHitKind.Site AndAlso siteToastLatch.TryTake(hit.Host, nowTick) Then outcome.Toast = line
+        Catch ex As Exception
+        End Try
+        Return outcome
+    End Function
+
+    ' Batch 15/12 fix B: every slot that carries a site (its Sites, or its ScheduleSpec
+    ' "sites="), with its three stamps decrypted through BindStamp ("" absent, anything
+    ' undecryptable becomes an unmeasurable stamp, which reads as "blocked, no time").
+    ' Bound by MaxSlots, not the stored SlotCount, like every other notifier scan.
+    ' READ-ONLY; never throws (a scan that dies keeps what it had).
+    Friend Function RawSiteSlots(ByVal ini As IniFile) As List(Of UrlWatch.SiteSlot)
+        Dim rows As New List(Of UrlWatch.SiteSlot)
+        If ini Is Nothing Then Return rows
+        Try
+            For pos As Integer = 1 To ConfigIntegrity.MaxSlots
+                Dim sec As String = "Slot" & pos.ToString(CultureInfo.InvariantCulture)
+                Dim row As New UrlWatch.SiteSlot
+                For Each tok As String In If(ini.GetKeyValue(sec, "Sites"), "").Split(";"c)
+                    Dim t As String = tok.Trim()
+                    If t <> "" Then row.Sites.Add(t)
+                Next
+                row.WindowSites.AddRange(ParseSchedule(ini.GetKeyValue(sec, "ScheduleSpec")).Sites)
+                If row.Sites.Count = 0 AndAlso row.WindowSites.Count = 0 Then Continue For
+                row.UntilText = BindStamp(ini.GetKeyValue(sec, "Until"))
+                row.StartAtText = BindStamp(ini.GetKeyValue(sec, "StartAt"))
+                row.WindowUntilText = BindStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
+                rows.Add(row)
+            Next
+        Catch ex As Exception
+        End Try
+        Return rows
+    End Function
 
     ' v1.1 S7b (P45), DISPLAY-ONLY: credit one redirect to the stats sidecar the
     ' notifier alone writes (%ProgramData%\MonkMode\stats-notify.ini). Reached at most
@@ -840,20 +932,6 @@ Public Class Form1
             End If
         Next
         Return ""
-    End Function
-
-    ' The union of the armed slots' URL patterns, re-read from disk each pass (the CLI is
-    ' their only writer, and a slot armed after this notifier launched must start being
-    ' watched within one beat - the S4 lesson from the app-kill mirror). Empty on ANY
-    ' failure: an unreadable config means no redirect, never a redirect against a stale set.
-    Private Function ActiveUrlPatterns() As List(Of String)
-        Try
-            Dim ini As New IniFile
-            ini.Load(IniPath())
-            Return RawSlotUrlPatterns(ini)
-        Catch ex As Exception
-            Return New List(Of String)
-        End Try
     End Function
 
     ' Computes the clock-change-compensated end time from the persisted
