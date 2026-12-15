@@ -53,6 +53,9 @@ public class ArmDoorTests : IDisposable
         Directory.CreateDirectory(Inbox);
         Directory.CreateDirectory(Outbox);
         Directory.CreateDirectory(_outside);
+        // As install.ps1 leaves it. A lock the door creates itself is SYSTEM + Administrators
+        // only, which this unelevated test account could not reopen on a second run.
+        File.WriteAllBytes(LockPath, Array.Empty<byte>());
     }
 
     public void Dispose()
@@ -67,6 +70,7 @@ public class ArmDoorTests : IDisposable
     private string Inbox => Path.Combine(_root, "inbox");
     private string Outbox => Path.Combine(_root, "outbox");
     private string LogPath => Path.Combine(_root, "door.log");
+    private string LockPath => Path.Combine(_root, "door.lock");
 
     private int Door(DateTime? now = null, string[]? args = null, TimeZoneInfo? tz = null) =>
         MonkMode.ArmDoor.Run(args ?? new[] { "door" }, _root, () => now ?? Now, tz ?? Uk, a => { _arms.Add(a); return _arm(a); });
@@ -566,6 +570,7 @@ public class ArmDoorTests : IDisposable
     {
         Directory.Delete(Inbox);
         Directory.Delete(Outbox);
+        File.Delete(LockPath);
 
         Assert.Equal(0, Door());
 
@@ -577,13 +582,48 @@ public class ArmDoorTests : IDisposable
     public void AnotherDoorHoldingTheLock_MeansThisOneDoesNothing()
     {
         var path = Req(Id, $"v1 instagram {End}\n");
-        using (new FileStream(Path.Combine(_root, "door.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        using (new FileStream(LockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
             Assert.Equal(0, Door());
         }
 
         Assert.True(File.Exists(path));
         Assert.Empty(_arms);
+        // Another run holding the lock is the normal case, not worth a log line.
+        Assert.DoesNotContain("door lock could not be taken", LogText());
+    }
+
+    [Fact]
+    public void LockThatCannotBeTaken_ForAnotherReason_IsLogged_NothingDone()
+    {
+        File.Delete(LockPath);
+        Directory.CreateDirectory(LockPath);
+        var path = Req(Id, $"v1 instagram {End}\n");
+
+        Assert.Equal(0, Door());
+
+        Assert.True(File.Exists(path));
+        Assert.Empty(_arms);
+        Assert.Contains("door lock could not be taken", LogText());
+    }
+
+    [Fact]
+    public void MissingLock_IsCreatedAdminOnly_NeverWithTheFoldersUsersRead()
+    {
+        File.Delete(LockPath);
+        Req(Id, $"v1 instagram {End}\n");
+
+        Door();
+
+        Assert.Equal($"armed {End}\n", Result(Id));
+        var acl = new FileInfo(LockPath).GetAccessControl();
+        Assert.True(acl.AreAccessRulesProtected);
+        var sids = acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier))
+            .Cast<System.Security.AccessControl.FileSystemAccessRule>()
+            .Select(r => r.IdentityReference.Value)
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(new[] { "S-1-5-18", "S-1-5-32-544" }, sids);
     }
 
     [Fact]

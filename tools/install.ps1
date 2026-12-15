@@ -365,6 +365,8 @@ try {
 #   inbox\   SYSTEM + Administrators full; Users may list the folder and create files in it,
 #            this folder only - no subfolders, no delete, no change to anyone's file or the folder.
 #   outbox\  SYSTEM + Administrators full; Users read.
+#   door.lock  SYSTEM + Administrators full, nothing else: a standard user who could open it
+#            unshared would switch the door off (monkmode door runs one at a time on it).
 # A folder that already exists as a reparse point refuses the install; one with an owner other
 # than SYSTEM or Administrators has its owner reset to Administrators before the ACL is stamped.
 #
@@ -419,11 +421,32 @@ try {
         }
         Set-Acl -LiteralPath $d -AclObject $acl
     }
-    Write-Host "Arm door folders ready: $doorDir (inbox: Users list + create files only; outbox and log: Users read)."
+    $doorLock = Join-Path $doorDir 'door.lock'
+    if (Test-Path -LiteralPath $doorLock) {
+        $lockItem = Get-Item -LiteralPath $doorLock -Force
+        if ($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "'$doorLock' already exists as a reparse point (a link) - refusing to use it."
+        }
+        if ($lockItem.PSIsContainer) {
+            throw "'$doorLock' already exists and is not a file."
+        }
+    } else {
+        New-Item -ItemType File -Path $doorLock | Out-Null
+    }
+    $lockAcl = New-Object Security.AccessControl.FileSecurity
+    $lockAcl.SetAccessRuleProtection($true, $false)
+    $lockAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        $systemSid, 'FullControl', 'Allow')))
+    $lockAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        $adminsSid, 'FullControl', 'Allow')))
+    Set-Acl -LiteralPath $doorLock -AclObject $lockAcl
+
+    Write-Host "Arm door folders ready: $doorDir (inbox: Users list + create files only; outbox and log: Users read; door.lock: admin-only)."
 
     # The task. LocalSystem, highest; at startup AND from now, then every minute, indefinitely
     # (the startup trigger covers later boots, the one-off trigger this one - no reboot needed).
-    # One instance at a time; runs on battery. cmd.exe by its full path, never PATH; the
+    # One instance at a time; runs on battery; a run still going after 10 minutes is ended, so
+    # one stuck run cannot hold the door shut. cmd.exe by its full path, never PATH; the
     # `if exist` keeps monkmode.exe unstarted while the inbox holds no request.
     $cmdExe   = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $doorExe  = Join-Path $installFull 'monkmode.exe'
@@ -433,7 +456,8 @@ try {
     $atStartup = New-ScheduledTaskTrigger -AtStartup
     $atStartup.Repetition = $everyMinute.Repetition
     $doorPrincipal = New-ScheduledTaskPrincipal -UserId $systemSid.Value -LogonType ServiceAccount -RunLevel Highest
-    $doorSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    $doorSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
     Register-ScheduledTask -TaskName $doorTask -Action $doorAction -Trigger @($atStartup, $everyMinute) `
         -Principal $doorPrincipal -Settings $doorSettings -Force | Out-Null
     if (-not (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue)) {

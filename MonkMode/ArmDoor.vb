@@ -44,6 +44,8 @@ Option Strict Off
 
 Imports System.Globalization
 Imports System.IO
+Imports System.Security.AccessControl
+Imports System.Security.Principal
 Imports System.Text
 Imports System.Text.RegularExpressions
 
@@ -237,14 +239,37 @@ Module ArmDoor
             If Not Directory.Exists(inbox) Then Return 0
             If IsLink(doorRoot) Then Return 0
             ' One door at a time (the task allows one instance; an admin's hand-run is the other).
-            ' A file in the admin-only door folder, not a Global\ name a standard user could squat.
-            Using lockStream As New FileStream(Path.Combine(doorRoot, LockName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+            ' A file in the admin-only door folder, not a Global\ name a standard user could squat;
+            ' the file itself is SYSTEM + Administrators only (install.ps1 4c, or OpenLock below).
+            Dim lockStream As FileStream
+            Try
+                lockStream = OpenLock(Path.Combine(doorRoot, LockName))
+            Catch ex As IOException When (ex.HResult And &HFFFF) = ErrorSharingViolation
+                Return 0   ' another door run holds it
+            Catch ex As Exception
+                Log(Path.Combine(doorRoot, LogName), clockUtc(), "door lock could not be taken (" & ex.GetType().Name & ") - nothing done")
+                Return 0
+            End Try
+            Using lockStream
                 ProcessDoor(doorRoot, clockUtc, tz, arm)
             End Using
         Catch
-            ' Another door holds the lock, or the root vanished: nothing armed, nothing lost.
+            ' The root vanished mid-run, or the clock threw: nothing armed, nothing lost.
         End Try
         Return 0
+    End Function
+
+    Private Const ErrorSharingViolation As Integer = 32
+
+    ' The lock as it is, or - when missing - created with its own protected ACL (SYSTEM and
+    ' Administrators full, nothing else), never the door folder's inherited Users read.
+    Private Function OpenLock(ByVal lockPath As String) As FileStream
+        If File.Exists(lockPath) Then Return New FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+        Dim sec As New FileSecurity()
+        sec.SetAccessRuleProtection(True, False)
+        sec.AddAccessRule(New FileSystemAccessRule(New SecurityIdentifier(WellKnownSidType.LocalSystemSid, Nothing), FileSystemRights.FullControl, AccessControlType.Allow))
+        sec.AddAccessRule(New FileSystemAccessRule(New SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, Nothing), FileSystemRights.FullControl, AccessControlType.Allow))
+        Return New FileInfo(lockPath).Create(FileMode.CreateNew, FileSystemRights.Read Or FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, sec)
     End Function
 
     Private Function IsLink(ByVal path As String) As Boolean
