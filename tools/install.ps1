@@ -119,12 +119,125 @@ $dataFiles = @(
 
 $serviceName = 'MONKMODE'
 
+# ============================================================================
+# The arm door, held quiet (15/12/2026). The SAME helpers are in tools\uninstall.ps1 -
+# keep the two copies in step by hand, like $dataFiles.
+#
+# The MonkMode-ArmDoor task can ARM A BLOCK at any minute. A safety check that runs while a
+# door run is in flight can pass, and the run then arms a block before the destructive steps.
+# So, before the first safety check: disable the task, stop a running instance, and take
+# door\door.lock exclusively - every door run holds that lock for its whole run, so holding
+# it proves no run is in flight and none can start. The lock is held through the destructive
+# steps. A refusal or failure on the way out re-enables the task (try/finally), so a refusal
+# never leaves the door silently off.
+# ============================================================================
+
+$doorTask = 'MonkMode-ArmDoor'
+
+# A new door.lock, created with its own protected ACL in ONE step (SYSTEM and Administrators
+# full, nothing else) - never a moment with door\'s inherited Users read. Returned open,
+# unshared.
+function New-DoorLockFile {
+    param([string]$LockPath)
+    $sec = New-Object Security.AccessControl.FileSecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)),
+        'FullControl', 'Allow')))
+    $sec.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+        (New-Object Security.Principal.SecurityIdentifier([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)),
+        'FullControl', 'Allow')))
+    return [IO.FileStream]::new($LockPath, [IO.FileMode]::CreateNew,
+        [Security.AccessControl.FileSystemRights]'Read, Write', [IO.FileShare]::None, 4096,
+        [IO.FileOptions]::None, $sec)
+}
+
+# door\door.lock taken exclusively, or $null when there is no door to hold: no door\ folder
+# (no door has ever run there), or a door\ that is a link (monkmode door does nothing in one).
+# Throws when the lock is not a plain file.
+function Open-DoorLock {
+    param([string]$DoorDir)
+    if (-not (Test-Path -LiteralPath $DoorDir)) { return $null }
+    if ((Get-Item -LiteralPath $DoorDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
+    $lockPath = Join-Path $DoorDir 'door.lock'
+    if (-not (Test-Path -LiteralPath $lockPath)) { return (New-DoorLockFile $lockPath) }
+    $lockItem = Get-Item -LiteralPath $lockPath -Force
+    if (($lockItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lockItem.PSIsContainer) {
+        throw "'$lockPath' is not a plain file, so the arm door cannot be proved idle. Changing nothing."
+    }
+    return [IO.FileStream]::new($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+# Disable and stop the task, then wait (bounded) until it is not Running and the lock is ours.
+# $Quiet carries what to undo: .Disabled (this script disabled the task) and .Lock (held).
+function Enter-DoorQuiet {
+    param($Quiet, [string]$DoorDir, [int]$TimeoutSeconds = 60)
+    $task = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+    if ($null -ne $task) {
+        if ($task.State -ne 'Disabled') {
+            Disable-ScheduledTask -TaskName $doorTask | Out-Null
+            $Quiet.Disabled = $true
+        }
+        Stop-ScheduledTask -TaskName $doorTask
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $now = Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue
+        if (($null -eq $now) -or ($now.State -ne 'Running')) {
+            try {
+                $Quiet.Lock = Open-DoorLock $DoorDir
+                return
+            } catch {
+                # Only "a door run still holds it" (sharing/lock violation) is waited out.
+                $e = $_.Exception
+                while (($null -ne $e.InnerException) -and -not ($e -is [IO.IOException])) { $e = $e.InnerException }
+                $code = $e.HResult -band 0xFFFF
+                if (-not (($e -is [IO.IOException]) -and (($code -eq 32) -or ($code -eq 33)))) { throw }
+            }
+        }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    throw ("The arm door ($doorTask) did not go idle within $TimeoutSeconds s - a door run may be arming a block right now. " +
+           "Refusing, and changing nothing; wait a minute and re-run.")
+}
+
+# Release the lock and re-enable the task this script disabled (if it still exists). Never
+# throws, so the error that brought us here is the one reported.
+function Exit-DoorQuiet {
+    param($Quiet)
+    if ($null -ne $Quiet.Lock) {
+        try { $Quiet.Lock.Dispose() } catch { }
+        $Quiet.Lock = $null
+    }
+    if ($Quiet.Disabled) {
+        $Quiet.Disabled = $false
+        try {
+            if (Get-ScheduledTask -TaskName $doorTask -ErrorAction SilentlyContinue) {
+                Enable-ScheduledTask -TaskName $doorTask | Out-Null
+            }
+        } catch {
+            Write-Host "WARNING: could not re-enable the $doorTask task ($_). Re-enable it by hand: Enable-ScheduledTask -TaskName $doorTask" -ForegroundColor Yellow
+        }
+    }
+}
+
 # ---- 1. Elevation self-check -------------------------------------------------
 $principal = New-Object Security.Principal.WindowsPrincipal(
     [Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)) {
     throw "install.ps1 must be run from an ELEVATED (Administrator) prompt: it writes to '$InstallDir' and edits the machine PATH."
 }
+
+# ---- 1a. Hold the arm door quiet before the first safety check ----------------
+# See "The arm door, held quiet" above. Everything from here to the end of the script runs
+# inside this try, so its finally re-enables the task on any refusal or failure (a success
+# re-registers it, enabled, in step 4c). The lock is released at the end of step 4c. The
+# steps inside are deliberately NOT re-indented, so they read exactly as they did before.
+# Pending request files are left alone: the door handles them once it is back on.
+$doorQuiet = [pscustomobject]@{ Disabled = $false; Lock = $null }
+try {
+Enter-DoorQuiet $doorQuiet (Join-Path $InstallDir 'door')
 
 # ---- 2. Refuse while the MONKMODE service exists (R9 freeze) ------------------
 # Never upgrade the binaries across an armed block. An existing service registration
@@ -374,7 +487,6 @@ try {
 $doorDir   = Join-Path $installFull 'door'
 $inboxDir  = Join-Path $doorDir 'inbox'
 $outboxDir = Join-Path $doorDir 'outbox'
-$doorTask  = 'MonkMode-ArmDoor'
 try {
     # Well-known SIDs, not names (localised on a non-English Windows).
     $systemSid = New-Object Security.Principal.SecurityIdentifier(
@@ -431,7 +543,9 @@ try {
             throw "'$doorLock' already exists and is not a file."
         }
     } else {
-        New-Item -ItemType File -Path $doorLock | Out-Null
+        # Created admin-only in one step (no moment with door\'s Users read), and held from
+        # here to the end of this step like a lock step 1a took.
+        $doorQuiet.Lock = New-DoorLockFile $doorLock
     }
     $lockAcl = New-Object Security.AccessControl.FileSecurity
     $lockAcl.SetAccessRuleProtection($true, $false)
@@ -464,6 +578,11 @@ try {
         throw "the task '$doorTask' is not registered after Register-ScheduledTask."
     }
     Write-Host "Registered the $doorTask task (LocalSystem, at startup and every minute): $cmdExe $doorArgs"
+    # The task is back, enabled: release the lock (step 1a) so the door can run again.
+    if ($null -ne $doorQuiet.Lock) {
+        $doorQuiet.Lock.Dispose()
+        $doorQuiet.Lock = $null
+    }
 } catch {
     throw ("The arm door step failed ($_). The payload has been copied but the door is NOT set up. " +
            "The installer has stopped BEFORE the PATH edit. Nothing about any block has changed; fix the cause and re-run.")
@@ -521,3 +640,9 @@ Write-Host "every monkmode command from a prompt that is ALREADY elevated and th
 Write-Host ""
 Write-Host "To remove MonkMode later, run tools\uninstall.ps1 (elevated) once no block is active - it is"
 Write-Host "fail-closed and refuses while a block is enforcing. Or remove by hand per docs\RUNBOOK.md section 3."
+
+} finally {
+    # Closes the try opened at step 1a: release the door lock if still held, and re-enable the
+    # task if this run disabled it and it still exists (a refusal or a failure part-way).
+    Exit-DoorQuiet $doorQuiet
+}
