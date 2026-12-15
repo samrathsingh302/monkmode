@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<!--
+    MonkMode - the --sites block page (batch 15/12/2026, fix B). GPLv3.
+
+    The notifier's URL watcher sends a front tab whose host a --sites block sinkholes here:
+    file:///<install dir>/blocked.html#h=<host>&u=<until>&r=<remaining>, every value
+    percent-encoded (UrlWatch.BlockPageTarget). Self-contained: no external resource of any
+    kind. The fragment is untrusted text and is rendered ONLY through textContent; anything
+    missing or malformed shows the plain line instead.
+-->
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Blocked - MonkMode</title>
+<style>
+  :root { --bg: #f7f7f5; --fg: #222; --muted: #666; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1b1d; --fg: #e8e8e8; --muted: #a0a0a0; }
+  }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: "Segoe UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  main { max-width: 36rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.6rem; font-weight: 600; margin: 0 0 0.75rem; overflow-wrap: anywhere; }
+  p { font-size: 1.1rem; color: var(--muted); margin: 0.25rem 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="line">This site is blocked by MonkMode</h1>
+  <p id="left"></p>
+  <p id="sign">MonkMode</p>
+</main>
+<script>
+(function () {
+  var plain = "This site is blocked by MonkMode";
+
+  // The three values, decoded; null when the fragment is missing or malformed.
+  function readFragment() {
+    var raw = (location.hash || "").replace(/^#/, "");
+    if (!raw) return null;
+    var out = {};
+    var pairs = raw.split("&");
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf("=");
+      if (eq < 1) return null;
+      var key = pairs[i].slice(0, eq);
+      if (key !== "h" && key !== "u" && key !== "r") return null;
+      try { out[key] = decodeURIComponent(pairs[i].slice(eq + 1)); } catch (e) { return null; }
+    }
+    if (!out.h || out.h.length > 253) return null;
+    if ((out.u || "").length > 64 || (out.r || "").length > 64) return null;
+    return out;
+  }
+
+  function render() {
+    var v = readFragment();
+    var line = plain, left = "";
+    if (v) {
+      line = v.h + " is blocked" + (v.u ? " until " + v.u : "");
+      if (v.u && v.r) left = v.r + " left";
+    }
+    document.getElementById("line").textContent = line;
+    document.getElementById("left").textContent = left;
+    document.title = (v ? v.h : "Site") + " blocked - MonkMode";
+  }
+
+  render();
+  window.addEventListener("hashchange", render);
+})();
+</script>
+</body>
+</html>
