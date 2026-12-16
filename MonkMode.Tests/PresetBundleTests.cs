@@ -58,6 +58,7 @@ internal static class LockGrammar
     // MM-Sites: non-comment, non-blank lines, trimmed, comma-joined.
     internal static string Sites(string path)
     {
+        if (Path.GetFileName(path).Equals("whatsapp-urls.txt", StringComparison.OrdinalIgnoreCase) && !File.Exists(path)) return "";
         var kept = new List<string>();
         foreach (var raw in File.ReadAllLines(path))
         {
@@ -267,7 +268,7 @@ internal static class LockGrammar
             {
                 case "doomscroll": siteFiles.Add("doomscroll.txt"); urlFiles.Add("shortform-urls.txt"); break;
                 case "shorts": urlFiles.Add("shortform-urls.txt"); break;
-                case "social": siteFiles.Add("social.txt"); presets.Add("social"); apps.Add("WhatsApp.exe"); break;
+                case "social": siteFiles.Add("social.txt"); urlFiles.Add("whatsapp-urls.txt"); presets.Add("social"); apps.Add("WhatsApp.exe"); break;
                 case "games": appFiles.Add("games-extra.txt"); appPresets.Add("games"); break;
             }
         }
@@ -396,6 +397,57 @@ public class PresetBundleFileTests
     }
 
     [Fact]
+    public void WhatsAppWebIsTheOnlyWhatsAppPagePatternAndTheCliAcceptsIt()
+    {
+        var urls = LockGrammar.Sites(PresetsDir.File("whatsapp-urls.txt"));
+        Assert.Equal("web.whatsapp.com", urls);
+        var packed = "";
+        var err = "";
+        Assert.True(MonkMode.Blocker.TryBuildUrlPatterns(urls, ref packed, ref err), err);
+        Assert.Equal(urls, packed);
+    }
+
+    // Check the expanded host names, since a bare whatsapp.com also blocks web.whatsapp.com.
+    private static string[] BridgeSafeHosts(IEnumerable<string> domains)
+    {
+        var hosts = MonkMode.Blocker.BuildHostsEntries(domains)
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split(' ')[1]).ToArray();
+        Assert.NotEmpty(hosts);
+        Assert.DoesNotContain("web.whatsapp.com", hosts, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("whatsapp.com", hosts, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain(hosts, h => h.EndsWith("whatsapp.net", StringComparison.OrdinalIgnoreCase));
+        return hosts;
+    }
+
+    [Fact]
+    public void SocialListBlocksTheWebsiteAndLeavesTheBridgeReachable()
+    {
+        var hosts = BridgeSafeHosts(Tokens("social.txt"));
+        Assert.Contains("www.whatsapp.com", hosts);
+        Assert.Contains("m.whatsapp.com", hosts);
+        Assert.Contains("instagram.com", hosts);
+    }
+
+    [Fact]
+    public void BuiltInSocialPresetAlsoLeavesTheBridgeReachable()
+    {
+        var domains = new List<string>();
+        var err = "";
+        Assert.True(MonkMode.Blocker.TryExpandPresets("social", ref domains, ref err), err);
+        BridgeSafeHosts(domains);
+    }
+
+    [Theory]
+    [InlineData("WhatsApp", true)]
+    [InlineData("whatsapp-bridge", false)]
+    public void WhatsAppKillListTargetsOnlyTheDesktopApp(string processName, bool expected)
+    {
+        Assert.Equal(expected, monkmode.Service1.ProcessNameInKillList("WhatsApp.exe", processName));
+        Assert.Equal(expected, mm_notify.Form1.ProcessNameInKillList("WhatsApp.exe", processName));
+    }
+
+    [Fact]
     public void Doomscroll_IsTheP64Set()
     {
         // P64: decision 11's whole-domain TikTok and X, plus the existing video.txt set.
@@ -428,6 +480,7 @@ public class PresetBundleFileTests
 
     [Theory]
     [InlineData("shortform-urls.txt")]
+    [InlineData("whatsapp-urls.txt")]
     [InlineData("doomscroll.txt")]
     [InlineData("games-extra.txt")]
     [InlineData("video.txt")]
@@ -448,6 +501,7 @@ public class PresetBundleFileTests
 
     [Theory]
     [InlineData("shortform-urls.txt")]
+    [InlineData("whatsapp-urls.txt")]
     [InlineData("doomscroll.txt")]
     [InlineData("games-extra.txt")]
     public void EveryTokenIsTrimmedLowercaseAndFreeOfAScheme(string file)
@@ -467,6 +521,7 @@ public class PresetBundleFileTests
         // An empty list is legal at runtime (the wrapper warns and arms what is left), but a
         // SHIPPED empty list would mean a bundle that silently blocks nothing.
         Assert.NotEmpty(Tokens("shortform-urls.txt"));
+        Assert.NotEmpty(Tokens("whatsapp-urls.txt"));
         Assert.NotEmpty(Tokens("doomscroll.txt"));
         Assert.NotEmpty(Tokens("games-extra.txt"));
     }
@@ -620,7 +675,7 @@ public class PresetGrammarTests
                 "block",
                 "--sites", Doom + "," + Social,
                 "--preset", "social",
-                "--urls", Short,
+                "--urls", Short + ",web.whatsapp.com",
                 "--apps", "WhatsApp.exe," + GamesExtra,
                 "--app-preset", "games",
                 "--until", "2026-08-20 04:00",
@@ -637,6 +692,7 @@ public class PresetGrammarTests
                 "block",
                 "--sites", Social,
                 "--preset", "social",
+                "--urls", "web.whatsapp.com",
                 "--apps", "WhatsApp.exe," + GamesExtra,
                 "--app-preset", "games",
                 "--commit",
@@ -781,6 +837,16 @@ public class PresetGrammarTests
     public void EverythingAbsorbsAnyBundleNamedBesideIt()
     {
         Assert.Equal(Command("everything"), Command("social everything games"));
+    }
+
+    [Theory]
+    [InlineData("social")]
+    [InlineData("everything")]
+    public void WhatsAppBundlesBlockTheAppAndWatchTheBrowserPage(string bundle)
+    {
+        var cmd = Command(bundle);
+        Assert.Contains("WhatsApp.exe", FieldSet(cmd, "--apps"));
+        Assert.Contains("web.whatsapp.com", FieldSet(cmd, "--urls"));
     }
 
     [Fact]
@@ -1003,6 +1069,24 @@ public class PresetGrammarTests
             var cmd = LockGrammar.ComposeCommand(dir, Parse("shorts for 2h"));
             // Nothing but the length - which is the shape MM-ArmResolved refuses to send.
             Assert.Equal(new[] { "block", "--for", "2h" }, cmd);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EmptyOrMissingWhatsAppUrlsLeaveTheAppSitesAndOtherUrlsIntact(bool missing)
+    {
+        var dir = PresetsWithBlankedList("whatsapp-urls.txt");
+        try
+        {
+            if (missing) File.Delete(Path.Combine(dir, "whatsapp-urls.txt"));
+            Assert.Equal(
+                new[] { "block", "--sites", Social, "--preset", "social", "--apps", "WhatsApp.exe", "--for", "2h" },
+                LockGrammar.ComposeCommand(dir, Parse("social for 2h")));
+            var all = LockGrammar.ComposeCommand(dir, Parse("everything for 2h"));
+            Assert.Equal(Short, all[all.IndexOf("--urls") + 1]);
         }
         finally { Directory.Delete(dir, true); }
     }
@@ -1306,9 +1390,30 @@ public class PresetScriptTextTests
     }
 
     [Fact]
+    public void InstaKeepsTheSiteListAndAppAndAddsOnlyNonEmptyPagePatterns()
+    {
+        var body = Regex.Match(Text, @"(?ms)^function mm-insta\s*\{(.*?)^\}").Groups[1].Value;
+        Assert.Contains("$extra = @('--apps', 'WhatsApp.exe')", body);
+        Assert.Contains("$urls = MM-Sites 'whatsapp-urls.txt'", body);
+        Assert.Contains("if ($urls) { $extra += @('--urls', $urls) }", body);
+        Assert.Contains("MM-Arm 'social.txt' 'insta' $For $extra", body);
+        Assert.Equal("web.whatsapp.com", LockGrammar.Sites(PresetsDir.File("whatsapp-urls.txt")));
+    }
+
+    [Fact]
+    public void SocialBundleUsesTheWhatsAppUrlFileAndKeepsItsApp()
+    {
+        var social = Text.Split('\n').Single(line => line.TrimStart().StartsWith("'social' ", StringComparison.Ordinal));
+        Assert.Contains("$urlFiles += 'whatsapp-urls.txt'", social);
+        Assert.Contains("$apps += 'WhatsApp.exe'", social);
+        // MM-Dedupe returns a single array object. @() around it nests the array in PS 5.1.
+        Assert.DoesNotContain("@(MM-Dedupe", Text);
+    }
+
+    [Fact]
     public void EveryBundleFileNamedByTheScriptExistsOnDisk()
     {
-        foreach (var f in new[] { "doomscroll.txt", "shortform-urls.txt", "social.txt", "games-extra.txt", "video.txt", "reddit.txt" })
+        foreach (var f in new[] { "doomscroll.txt", "shortform-urls.txt", "whatsapp-urls.txt", "social.txt", "games-extra.txt", "video.txt", "reddit.txt" })
         {
             Assert.True(Text.Contains($"'{f}'", StringComparison.Ordinal), f);
             Assert.True(System.IO.File.Exists(PresetsDir.File(f)), f);

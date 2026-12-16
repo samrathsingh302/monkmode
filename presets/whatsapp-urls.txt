@@ -1,0 +1,2 @@
+# Watch WhatsApp Web in the front browser window only, leaving the bridge connected.
+web.whatsapp.com

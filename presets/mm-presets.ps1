@@ -15,7 +15,9 @@ function MM-IsAdmin {
 }
 
 function MM-Sites([string]$file) {
-    (Get-Content (Join-Path $global:MonkModeLists $file) |
+    $path = Join-Path $global:MonkModeLists $file
+    if ($file -eq 'whatsapp-urls.txt' -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { return '' }
+    (Get-Content $path |
         Where-Object { $_ -match '\S' -and $_.Trim() -notmatch '^#' } |
         ForEach-Object { $_.Trim() }) -join ','
 }
@@ -68,7 +70,14 @@ function MM-Arm([string]$listFile, [string]$key, [string]$For, [string[]]$extraA
 # Duration is optional; without it the defaults.ini value is used.
 #   mm-video            mm-video 3h          mm-video midnight
 function mm-video  { param([string]$For) MM-Arm 'video.txt'  'video'  $For @() }
-function mm-insta  { param([string]$For) MM-Arm 'social.txt' 'insta'  $For @('--apps', 'WhatsApp.exe') }
+function mm-insta {
+    param([string]$For)
+    $extra = @('--apps', 'WhatsApp.exe')
+    $urls = MM-Sites 'whatsapp-urls.txt'
+    if ($urls) { $extra += @('--urls', $urls) }
+    else { Write-Host (MM-EmptyListWarning 'whatsapp-urls.txt') -ForegroundColor Yellow }
+    MM-Arm 'social.txt' 'insta' $For $extra
+}
 function mm-reddit { param([string]$For) MM-Arm 'reddit.txt' 'reddit' $For @() }
 
 # --- Always-on schedule for the video set ---
@@ -269,24 +278,26 @@ function MM-ParseLockArgs([string[]]$Words, [datetime]$Now = (Get-Date), [string
 # PURE. Bundle names -> the input SOURCES they name; no file is read here, the .txt names are
 # returned and the caller reads them. Deduped, order preserved (doomscroll and shorts share a url
 # list). `social` is the existing social preset widened, not narrowed: the site table's `social`
-# category AND social.txt AND the WhatsApp app-kill mm-insta already carries.
+# category AND social.txt AND the WhatsApp app-kill and page watch mm-insta carries.
 function MM-BundleFlags([string[]]$Bundles) {
     $siteFiles = @(); $urlFiles = @(); $appFiles = @(); $presets = @(); $appPresets = @(); $apps = @()
     foreach ($b in $Bundles) {
         switch (([string]$b).Trim().ToLowerInvariant()) {
             'doomscroll' { $siteFiles += 'doomscroll.txt'; $urlFiles += 'shortform-urls.txt' }
             'shorts'     { $urlFiles += 'shortform-urls.txt' }
-            'social'     { $siteFiles += 'social.txt'; $presets += 'social'; $apps += 'WhatsApp.exe' }
+            'social'     { $siteFiles += 'social.txt'; $urlFiles += 'whatsapp-urls.txt'; $presets += 'social'; $apps += 'WhatsApp.exe' }
             'games'      { $appFiles += 'games-extra.txt'; $appPresets += 'games' }
         }
     }
+    # MM-Dedupe already returns an array. Wrapping it in @() makes the two URL files
+    # in everything one item and turns the app name into 'System.Object[]' on -join.
     @{
-        SiteFiles  = @(MM-Dedupe $siteFiles)
-        UrlFiles   = @(MM-Dedupe $urlFiles)
-        AppFiles   = @(MM-Dedupe $appFiles)
-        Presets    = @(MM-Dedupe $presets)
-        AppPresets = @(MM-Dedupe $appPresets)
-        Apps       = @(MM-Dedupe $apps)
+        SiteFiles  = (MM-Dedupe $siteFiles)
+        UrlFiles   = (MM-Dedupe $urlFiles)
+        AppFiles   = (MM-Dedupe $appFiles)
+        Presets    = (MM-Dedupe $presets)
+        AppPresets = (MM-Dedupe $appPresets)
+        Apps       = (MM-Dedupe $apps)
     }
 }
 
