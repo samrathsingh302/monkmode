@@ -124,10 +124,11 @@ public class ArmDoorTests : IDisposable
             ("reddit", new[] { "reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "np.reddit.com", "redd.it", "i.redd.it" }),
             ("x", new[] { "x.com", "twitter.com" }),
             ("youtube", new[] { "youtube.com", "youtu.be" }),
+            ("whatsapp", Array.Empty<string>()),
         };
         Assert.Equal(expected.Select(e => e.Name).ToArray(), MonkMode.ArmDoor.TableNames());
         foreach (var e in expected) Assert.Equal(e.Domains, MonkMode.ArmDoor.TableDomains(e.Name));
-        Assert.Null(MonkMode.ArmDoor.TableDomains("whatsapp"));
+        Assert.Null(MonkMode.ArmDoor.TableDomains("whatsapp-web"));
     }
 
     // ---- the one line a request can reach ----
@@ -170,7 +171,7 @@ public class ArmDoorTests : IDisposable
     [InlineData("v1 \"instagram\" " + End, "a word holds a character outside a-z 0-9 : T -")]
     [InlineData("v1 instagram;calc " + End, "a word holds a character outside a-z 0-9 : T -")]
     [InlineData("v1 instagram " + End + " 2026-12-15T22:00", "a second end")]
-    [InlineData("v1 whatsapp " + End, "an unknown site name")]
+    [InlineData("v1 whatsapp-web " + End, "an unknown site name")]
     [InlineData("v1 instagram instagram " + End, "a repeated site name")]
     [InlineData("v1 Instagram " + End, "a word holds a character outside a-z 0-9 : T -")]
     [InlineData("v1 INSTAGRAM " + End, "a word holds a character outside a-z 0-9 : T -")]
@@ -187,7 +188,7 @@ public class ArmDoorTests : IDisposable
     [InlineData("v1 instagram " + End + " ", "a word holds a character outside a-z 0-9 : T -")]
     [InlineData("v1", "no word was given")]
     [InlineData("v1 " + End, "no site name")]
-    [InlineData("v1 snapchat tiktok instagram reddit x youtube youtube " + End, "more than 7 words")]
+    [InlineData("v1 snapchat tiktok instagram reddit x youtube whatsapp whatsapp " + End, "more than 8 words")]
     [InlineData("v1 instagram " + End + "\rv1 x " + End, "not one line")]
     public void HostileRequest_IsRefused_ArmsNothing(string line, string reason)
     {
