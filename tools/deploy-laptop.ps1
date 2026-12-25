@@ -54,27 +54,34 @@ $configName  = 'monkmode_settings.ini'
 $hostsMarker = '#### MonkMode Entries ####'
 $productExes = @('monkmode', 'MonkMode_srv', 'mm_notify', 'mm_guard')
 
-# The request word a door must hold to arm WhatsApp. What it arms is the door's own tests' business.
+# What a door that arms WhatsApp holds: the request word, and the two fixed values it arms with
+# (MonkMode/ArmDoor.vb: WhatsAppName, WhatsAppApps, WhatsAppUrls).
 $doorWord = 'whatsapp'
+$doorApps = 'WhatsApp.exe,WhatsApp.Root.exe'
+$doorUrls = 'web.whatsapp.com'
 
 # ============================================================================
 # Pure decisions: values in, reasons out. An empty list is the only "go ahead".
 # ============================================================================
 
-# Every value of one key in one section of ini TEXT (a repeated section or key gives several).
+# Every value of one key in one section of ini TEXT (a repeated section or key gives several, where
+# the product keeps the last). Line for line the product's own reader, IniFile.vb Load: a line ends at
+# CRLF, LF or a CR alone; ; and # start a comment; a value is everything after the first =, untrimmed.
+# Characters are compared as numbers: PowerShell's -eq and StartsWith('[') skip invisible ones.
 function Get-IniValues {
     param([string]$Text, [string]$Section, [string]$Key)
+    $same = [StringComparison]::OrdinalIgnoreCase
     $inSection = $false
-    foreach ($raw in ($Text -split "`r?`n")) {
-        $line = $raw.Trim()
-        if ($line -eq '' -or $line.StartsWith(';')) { continue }
-        if ($line.StartsWith('[') -and $line.EndsWith(']')) {
-            $inSection = ($line.Substring(1, $line.Length - 2).Trim() -ieq $Section)
+    foreach ($line in ($Text -split "`r`n|`n|`r")) {
+        $trimmed = $line.Trim()
+        if ($trimmed.Length -eq 0 -or $trimmed[0] -eq [char]';' -or $trimmed[0] -eq [char]'#') { continue }
+        if ($trimmed[0] -eq [char]'[' -and $trimmed[$trimmed.Length - 1] -eq [char]']') {
+            $inSection = [string]::Equals($trimmed.Substring(1, $trimmed.Length - 2).Trim(), $Section, $same)
             continue
         }
-        $eq = $line.IndexOf('=')
-        if ($inSection -and $eq -ge 1 -and $line.Substring(0, $eq).Trim() -ieq $Key) {
-            $line.Substring($eq + 1).Trim()
+        $eq = $line.IndexOf([char]'=')
+        if ($inSection -and $eq -gt 0 -and [string]::Equals($line.Substring(0, $eq).Trim(), $Key, $same)) {
+            $line.Substring($eq + 1)
         }
     }
 }
@@ -84,8 +91,9 @@ function Get-IniValues {
 #   $HostsFile      a Read-TextFile record. A laptop always has a hosts file, so absent refuses.
 #   $Configs        Read-Configs records. A config may be absent only where nothing says it should exist.
 #   $Running        names of MonkMode processes running now; $null when that could not be read.
+#   $InstallFolder  Get-FolderState of the install folder. Only 'Absent' excuses a config missing there.
 function Get-LiveBlockReasons {
-    param([string]$ServiceStatus, $HostsFile, $Configs, $Running)
+    param([string]$ServiceStatus, $HostsFile, $Configs, $Running, [string]$InstallFolder)
 
     if (@('Absent', 'Stopped') -cnotcontains $ServiceStatus) {
         "the $serviceName service reads '$ServiceStatus', not Stopped: a block may be live"
@@ -101,6 +109,9 @@ function Get-LiveBlockReasons {
     if ($ServiceStatus -cne 'Absent' -and @($Configs | Where-Object { $_.ServiceHome }).Count -eq 0) {
         "the $serviceName service is registered but its folder could not be read, so its config was not checked"
     }
+    if ($InstallFolder -cne 'Absent' -and @($Configs | Where-Object { $_.InstallHome -and $_.State -cne 'Absent' }).Count -eq 0) {
+        "the install folder $installDir $(if ($InstallFolder -ceq 'There') { 'is there but holds no config' } else { 'could not be looked at' }): cannot tell whether a block is live"
+    }
     foreach ($c in @($Configs | Where-Object { $_ })) {
         if ($c.State -ceq 'Absent') {
             if ($c.ServiceHome) { "$($c.Path) is missing, though the registered service runs from that folder" }
@@ -109,6 +120,12 @@ function Get-LiveBlockReasons {
         }
         if ($c.State -cne 'Text' -or $null -eq $c.Text -or $c.Text.Contains([string][char]0)) {
             "$($c.Path) could not be read$(if ($c.Error) { " ($($c.Error))" })"
+            continue
+        }
+        # Windows PowerShell and the service's .NET do not trim every character alike. The service
+        # writes only printable ASCII while no block is set, so anything else is not understood.
+        if ($c.Text -cmatch '[^\t\r\n\x20-\x7E]') {
+            "$($c.Path) holds a character the service may read differently: cannot tell whether a block is live"
             continue
         }
         $slots = @(Get-IniValues $c.Text 'Slots' 'SlotCount')
@@ -123,10 +140,37 @@ function Get-LiveBlockReasons {
     elseif (@($Running).Count -gt 0) { "MonkMode is running ($(@($Running) -join ', ')): a block may be live, and its files are in use" }
 }
 
-# Does ArmDoor.vb TEXT hold the word as a whole string literal in code (a comment does not count)?
-function Test-SourceDoorWord {
+# Does ArmDoor.vb TEXT declare what arms WhatsApp: the name, that name in the table of site names, and
+# the two fixed values? Each as a declaration of its own, so a comment or a stray "whatsapp" is not one.
+function Test-SourceDoor {
     param([string]$Source)
-    return $Source -cmatch ('(?m)^(?:[^''"\r\n]|"[^"\r\n]*")*"' + $doorWord + '"')
+    $start = '(?m)^[ \t]*(?:Private|Friend|Public) '
+    $end = '[ \t\r]*(?:''.*)?$'
+    foreach ($line in @(
+        ('Const WhatsAppName As String = "' + [regex]::Escape($doorWord) + '"' + $end)
+        ('ReadOnly SiteNames As String\(\) = \{(?:[^''}]*,)?\s*WhatsAppName\s*[,}]')
+        ('Const WhatsAppApps As String = "' + [regex]::Escape($doorApps) + '"' + $end)
+        ('Const WhatsAppUrls As String = "' + [regex]::Escape($doorUrls) + '"' + $end))) {
+        if ($Source -cnotmatch ($start + $line)) { return $false }
+    }
+    return $true
+}
+
+# Can this list of SDKs ("10.0.400 [folder]" a line) build the .NET 10 projects? Line by line on
+# purpose: -match on a list filters it, but on the one string a single line gives, it is a yes or no.
+function Test-SdkLines {
+    param([string[]]$Lines)
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*(\d+)\.' -and [int]$Matches[1] -ge 10) { return $true }
+    }
+    return $false
+}
+
+# The arm door's task, when it is there and has to be held off. Only the one install.ps1 registers, in
+# the root folder: a second task of that name would make State a list, and one 'Disabled' in it a yes.
+function Get-DoorTaskToHold {
+    param($Tasks)
+    $Tasks | Where-Object { $_.TaskName -eq $doorTask -and $_.TaskPath -eq '\' -and $_.State -ne 'Disabled' }
 }
 
 # Is what a build would take from this repo the committed door that knows whatsapp?
@@ -135,7 +179,7 @@ function Get-SourceReasons {
     param($Head, $DoorSource, $Status)
     if (-not $Head) { "git could not read this repo's HEAD"; return }
     if ($null -eq $DoorSource) { "MonkMode/ArmDoor.vb could not be read at HEAD" }
-    elseif (-not (Test-SourceDoorWord $DoorSource)) { "the door at HEAD does not know whatsapp (MonkMode/ArmDoor.vb): merge and pull that first" }
+    elseif (-not (Test-SourceDoor $DoorSource)) { "the door at HEAD does not know whatsapp (MonkMode/ArmDoor.vb): merge and pull that first" }
     if ($null -eq $Status) { "git could not say whether the repo is clean" }
     elseif (@($Status).Count -gt 0) { "the repo has uncommitted changes, so a build would not be HEAD: $((@($Status) | ForEach-Object { $_.Trim() }) -join '; ')" }
 }
@@ -143,7 +187,7 @@ function Get-SourceReasons {
 # All the refusals for one set of readings (Get-Readings).
 function Get-Refusals {
     param($Readings)
-    Get-LiveBlockReasons $Readings.ServiceStatus $Readings.HostsFile $Readings.Configs $Readings.Running
+    Get-LiveBlockReasons $Readings.ServiceStatus $Readings.HostsFile $Readings.Configs $Readings.Running $Readings.InstallFolder
     Get-SourceReasons $Readings.Head $Readings.DoorSource $Readings.Status
     if (-not $Readings.HasSdk) { "no dotnet with a .NET 10 (or later) SDK was found, so nothing could be built" }
 }
@@ -179,6 +223,15 @@ function Read-TextFile {
     return $r
 }
 
+# 'There' | 'Absent' | 'Unreadable', Absent only when Windows says so, like Read-TextFile. A link or a
+# file in that place is There.
+function Get-FolderState {
+    param([string]$Path)
+    try { [void][IO.File]::GetAttributes($Path); return 'There' }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return 'Absent' }
+    catch { return 'Unreadable' }
+}
+
 function Read-Configs {
     param([string[]]$Folders, [string]$ServiceFolder)
     foreach ($f in @(@($Folders) + $ServiceFolder | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Sort-Object -Unique)) {
@@ -188,16 +241,30 @@ function Read-Configs {
             Path = $path; State = $file.State; Text = $file.Text; Error = $file.Error
             ServiceHome = ($f -ieq "$ServiceFolder".TrimEnd('\'))
             HasBackup = ((Read-TextFile "$path.bak").State -cne 'Absent')
+            InstallHome = ($f -ieq $installDir)
         }
     }
 }
 
-# Does a built monkmode.dll hold the word? .NET keeps each string literal as its length, then
-# UTF-16, then one flag byte, so the length byte makes this the whole literal: whatsapp.exe is not whatsapp.
-function Test-DllDoorWord {
+# Does a built monkmode.dll hold the word and both fixed values? .NET keeps each string literal as its
+# length, then UTF-16, then one flag byte, so the length byte makes this the whole literal:
+# whatsapp.exe is not whatsapp.
+function Test-DllDoor {
     param([string]$Path)
-    $literal = [byte[]](@($doorWord.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($doorWord) + 0)
-    return [BitConverter]::ToString([IO.File]::ReadAllBytes($Path)).Contains([BitConverter]::ToString($literal))
+    $dll = [BitConverter]::ToString([IO.File]::ReadAllBytes($Path))
+    foreach ($text in $doorWord, $doorApps, $doorUrls) {
+        $literal = [byte[]](@($text.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($text) + 0)
+        if (-not $dll.Contains([BitConverter]::ToString($literal))) { return $false }
+    }
+    return $true
+}
+
+# The same as words for Show-Readings. Never a refusal: an install rebuilds dist and replaces the copy.
+function Get-DllDoorAnswer {
+    param([string]$Path, [string]$IfMissing)
+    try { if (Test-DllDoor $Path) { return 'yes' } else { return 'no' } }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $IfMissing }
+    catch { return "could not be read ($($_.Exception.GetBaseException().Message))" }
 }
 
 # git's output lines, or $null when it failed. --no-optional-locks: status must not even refresh the index.
@@ -227,9 +294,11 @@ function Get-Readings {
     $door = Get-GitLines $Repo @('show', 'HEAD:MonkMode/ArmDoor.vb')
     if ($null -ne $door) { $r.DoorSource = $door -join "`n" }
     $r.Status = Get-GitLines $Repo @('status', '--porcelain', '--untracked-files=all')
-    # The same two places build-dist.ps1 looks for an SDK.
+    # The same two places build-dist.ps1 looks, and like it the first that has any SDK is the one used.
     foreach ($d in @((Get-Command dotnet -ErrorAction SilentlyContinue).Source, (Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'))) {
-        if ($d -and (Test-Path -LiteralPath $d) -and @((& $d --list-sdks) -match '^[1-9]\d+\.').Count -gt 0) { $r.HasSdk = $true }
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        $sdks = @(& $d --list-sdks)
+        if (@($sdks -match '^\d+\.').Count -gt 0) { $r.HasSdk = Test-SdkLines $sdks; break }
     }
 
     try { $r.Running = @(Get-Process -ErrorAction Stop | Where-Object { $productExes -contains $_.Name } | ForEach-Object { $_.Name }) }
@@ -238,6 +307,7 @@ function Get-Readings {
     $serviceFolder = $null
     try { $serviceFolder = Get-ImageFolder (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -ErrorAction Stop).ImagePath } catch { }
     # dist\ too: it is a runnable install, and build-dist.ps1 would refuse over a block armed there.
+    $r.InstallFolder = Get-FolderState $installDir
     $r.Configs = @(Read-Configs @($installDir, (Join-Path $Repo 'dist')) $serviceFolder)
     $r.ServiceStatus = Get-ServiceStatus
     return [pscustomobject]$r
@@ -245,16 +315,13 @@ function Get-Readings {
 
 function Show-Readings {
     param($Readings)
-    $installedDll = Join-Path $installDir 'monkmode.dll'
-    $installed = 'no door is installed'
-    if (Test-Path -LiteralPath $installedDll) {
-        $installed = try { if (Test-DllDoorWord $installedDll) { 'yes' } else { 'no' } } catch { "could not be read ($($_.Exception.Message))" }
-    }
-    Write-Host "Repo HEAD:                      $($Readings.HeadLine)"
-    Write-Host "Door at HEAD knows whatsapp:    $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (Test-SourceDoorWord $Readings.DoorSource) { 'yes' } else { 'no' })"
-    Write-Host "Installed door knows whatsapp:  $installed"
-    Write-Host "Service $($serviceName):               $($Readings.ServiceStatus)"
-    Write-Host "Hosts file marker:              $(if ($Readings.HostsFile.State -cne 'Text') { $Readings.HostsFile.State } elseif ($Readings.HostsFile.Text.IndexOf($hostsMarker, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'PRESENT' } else { 'not there' })"
+    Write-Host "Repo HEAD:                         $($Readings.HeadLine)"
+    Write-Host "Door at HEAD knows whatsapp:       $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (Test-SourceDoor $Readings.DoorSource) { 'yes' } else { 'no' })"
+    Write-Host "Built door (dist) knows whatsapp:  $(Get-DllDoorAnswer (Join-Path $distDir 'monkmode.dll') 'not built yet')"
+    Write-Host "Installed door knows whatsapp:     $(Get-DllDoorAnswer (Join-Path $installDir 'monkmode.dll') 'no door is installed')"
+    Write-Host "Install folder:                    $($Readings.InstallFolder)"
+    Write-Host "Service $($serviceName):                  $($Readings.ServiceStatus)"
+    Write-Host "Hosts file marker:                 $(if ($Readings.HostsFile.State -cne 'Text') { $Readings.HostsFile.State } elseif ($Readings.HostsFile.Text.IndexOf($hostsMarker, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'PRESENT' } else { 'not there' })"
     foreach ($c in $Readings.Configs) {
         $what = $c.State
         if ($c.State -ceq 'Text') {
@@ -262,7 +329,7 @@ function Show-Readings {
         }
         Write-Host "Config $($c.Path): $what"
     }
-    Write-Host "MonkMode programs running:      $(if ($null -eq $Readings.Running) { 'could not be read' } elseif (@($Readings.Running).Count) { $Readings.Running -join ', ' } else { 'none' })"
+    Write-Host "MonkMode programs running:         $(if ($null -eq $Readings.Running) { 'could not be read' } elseif (@($Readings.Running).Count) { $Readings.Running -join ', ' } else { 'none' })"
 }
 
 function Show-Refusals {
@@ -295,7 +362,10 @@ function Invoke-ElevatedCopy {
         throw
     }
     $p.WaitForExit()
-    return $p.ExitCode
+    # PowerShell turns an exit code Windows will not give into $null, and `exit $null` is 0: a success.
+    $code = $p.ExitCode
+    if ($null -eq $code) { throw 'Windows gave no exit code for the elevated copy: read its log to see how it ended.' }
+    return $code
 }
 
 # The order of an install. Each step is a scriptblock, so the tests can prove the order without a
@@ -320,8 +390,24 @@ function Invoke-Deploy {
     } finally {
         & $Steps.ReleaseDoor | Out-Host
     }
-    & $Steps.ReadBack | Out-Host
+    try { & $Steps.ReadBack | Out-Host }
+    catch { throw "the install itself had finished; only reading it back afterwards failed: $($_.Exception.Message)" }
     return 0
+}
+
+# A path's permissions, printed. A native program's failure throws nothing by itself.
+function Show-Permissions {
+    param([string]$Path)
+    & icacls.exe $Path
+    if ($LASTEXITCODE -ne 0) { throw "icacls could not read the permissions of $Path (exit $LASTEXITCODE)." }
+}
+
+# A program's version from the file itself. The program is not started: monkmode.exe may restore its
+# config on any start, `version` included.
+function Get-VersionLine {
+    param([string]$Path)
+    $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    return "$Path is version $($v.FileVersion) ($($v.ProductVersion))"
 }
 
 # The installed product files are the built ones, byte for byte. Throws on the first that is not.
@@ -342,13 +428,12 @@ $deploySteps = @{
     Read = { $r = Get-Readings $repo; Show-Readings $r; $r }
     Build = {
         & (Join-Path $repo 'tools\build-dist.ps1') -SelfContained
-        if (-not (Test-DllDoorWord (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built does not know whatsapp.' }
+        if (-not (Test-DllDoor (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built does not know whatsapp.' }
     }
     # A run in flight is waited out, never stopped (install.ps1, "The arm door, held quiet"). A door
     # program still going after that shows up in the readings as MonkMode running, and refuses.
     HoldDoor = {
-        $task = Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -eq $doorTask }
-        if ($null -eq $task -or $task.State -eq 'Disabled') { return }
+        if (@(Get-DoorTaskToHold (Get-ScheduledTask -ErrorAction Stop)).Count -eq 0) { return }
         $script:doorHeld = $true
         Disable-ScheduledTask -TaskName $doorTask -ErrorAction Stop | Out-Null
         $deadline = (Get-Date).AddSeconds(60)
@@ -376,8 +461,8 @@ $deploySteps = @{
         $t | Format-List TaskName, State
         $t.Principal | Format-List UserId, RunLevel, LogonType
         $t.Actions | Format-List Execute, Arguments
-        foreach ($p in @('door', 'door\inbox', 'door\outbox', 'door\door.lock')) { & icacls.exe (Join-Path $installDir $p) }
-        & (Join-Path $installDir 'monkmode.exe') version
+        foreach ($p in @('door', 'door\inbox', 'door\outbox', 'door\door.lock')) { Show-Permissions (Join-Path $installDir $p) }
+        Get-VersionLine (Join-Path $installDir 'monkmode.exe')
     }
 }
 

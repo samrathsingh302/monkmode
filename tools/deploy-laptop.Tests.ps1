@@ -10,20 +10,27 @@ BeforeAll {
     New-Item -ItemType Directory -Path $script:Tmp | Out-Null
 
     $script:IdleIni = "[Time]`r`nUntil=abc`r`n[Schedule]`r`nSpec=`r`nActiveUntil=x`r`n[Slots]`r`nSlotCount=0`r`nNextSlotId=4`r`n"
-    $script:DoorVb = "    ' a comment`n" + '    Private Const WhatsAppName As String = "whatsapp"' + "`n"
+    # The four lines piece A's ArmDoor.vb arms WhatsApp with, as they stand there (ce68f67).
+    $script:DoorVb = @(
+        "    ' a comment"
+        '    Private Const WhatsAppName As String = "whatsapp"'
+        '    Private ReadOnly SiteNames As String() = {"snapchat", "tiktok", "instagram", "reddit", "x", "youtube", WhatsAppName}'
+        '    Private Const WhatsAppApps As String = "WhatsApp.exe,WhatsApp.Root.exe"'
+        '    Private Const WhatsAppUrls As String = "web.whatsapp.com"'
+    ) -join "`n"
 
     function New-File([string]$Text, [string]$State = 'Text') { [pscustomobject]@{ State = $State; Text = $Text; Error = '' } }
-    function New-Config([string]$Text, [string]$State = 'Text', [bool]$ServiceHome = $true, [bool]$HasBackup = $false) {
-        [pscustomobject]@{ Path = 'C:\x\monkmode_settings.ini'; State = $State; Text = $Text; Error = ''; ServiceHome = $ServiceHome; HasBackup = $HasBackup }
+    function New-Config([string]$Text, [string]$State = 'Text', [bool]$ServiceHome = $true, [bool]$HasBackup = $false, [bool]$InstallHome = $true) {
+        [pscustomobject]@{ Path = 'C:\x\monkmode_settings.ini'; State = $State; Text = $Text; Error = ''; ServiceHome = $ServiceHome; HasBackup = $HasBackup; InstallHome = $InstallHome }
     }
     # The reasons for an idle laptop with some values swapped. Hosts/Configs/Running may be $null on purpose.
     function Get-Live([hashtable]$Over = @{}) {
-        $v = @{ ServiceStatus = 'Stopped'; HostsFile = (New-File "127.0.0.1 localhost`r`n"); Configs = @(New-Config $script:IdleIni); Running = @() }
+        $v = @{ ServiceStatus = 'Stopped'; HostsFile = (New-File "127.0.0.1 localhost`r`n"); Configs = @(New-Config $script:IdleIni); Running = @(); InstallFolder = 'There' }
         foreach ($k in $Over.Keys) { $v[$k] = $Over[$k] }
         , @(Get-LiveBlockReasons @v)
     }
     function New-Readings([hashtable]$Over = @{}) {
-        $v = @{ ServiceStatus = 'Stopped'; HostsFile = (New-File 'x'); Configs = @(New-Config $script:IdleIni); Running = @()
+        $v = @{ ServiceStatus = 'Stopped'; HostsFile = (New-File 'x'); Configs = @(New-Config $script:IdleIni); Running = @(); InstallFolder = 'There'
                 Head = 'aaaa'; HeadLine = 'aaaa x'; DoorSource = $script:DoorVb; Status = @(); HasSdk = $true }
         foreach ($k in $Over.Keys) { $v[$k] = $Over[$k] }
         [pscustomobject]$v
@@ -34,8 +41,18 @@ AfterAll { Remove-Item -LiteralPath $script:Tmp -Recurse -Force -ErrorAction Sil
 
 Describe 'the live-block decision' {
     It 'passes an idle laptop' { (Get-Live).Count | Should -Be 0 }
-    It 'passes a laptop that never armed a block (no service, no config)' {
-        (Get-Live @{ ServiceStatus = 'Absent'; Configs = @(New-Config $null 'Absent' $false) }).Count | Should -Be 0
+    It 'passes an interrupted install: the service is gone, its config reads clean' {
+        (Get-Live @{ ServiceStatus = 'Absent'; Configs = @(New-Config $script:IdleIni 'Text' $false) }).Count | Should -Be 0
+    }
+    It 'passes no service and no config only where there is no install folder at all' {
+        (Get-Live @{ ServiceStatus = 'Absent'; Configs = @(New-Config $null 'Absent' $false); InstallFolder = 'Absent' }).Count | Should -Be 0
+    }
+    It 'refuses no service and no config when the install folder reads <_>' -ForEach @('There', 'Unreadable', 'absent', '') {
+        (Get-Live @{ ServiceStatus = 'Absent'; Configs = @(New-Config $null 'Absent' $false); InstallFolder = $_ }) -join ';' | Should -Match 'install folder'
+    }
+    It 'does not let a clean config elsewhere stand in for the install folder''s missing one' {
+        $dist = New-Config $script:IdleIni 'Text' $false $false $false
+        (Get-Live @{ ServiceStatus = 'Absent'; Configs = @((New-Config $null 'Absent' $false), $dist) }) -join ';' | Should -Match 'install folder'
     }
     It 'refuses service status <_>' -ForEach @('Running', 'StartPending', 'StopPending', 'Paused', 'Unreadable', 'stopped', '') {
         (Get-Live @{ ServiceStatus = $_ }) -join ';' | Should -Match 'not Stopped'
@@ -58,8 +75,34 @@ Describe 'the live-block decision' {
         @{ From = "SlotCount=0`r`n"; To = '' }
         @{ From = "SlotCount=0`r`n"; To = "SlotCount=0`r`nSlotCount=2`r`n" }
         @{ From = 'SlotCount=0'; To = ';SlotCount=0' }
+        @{ From = 'SlotCount=0'; To = '#SlotCount=0' }
         @{ From = '[Slots]'; To = '[Other]' }) {
         (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace($From, $To)) }) -join ';' | Should -Match 'SlotCount lines, not one'
+    }
+    # The service's reader (IniFile.vb) ends a line at CRLF, LF or a CR alone, and its last value wins.
+    It 'sees an armed config behind a lone CR: <Name>' -ForEach @(
+        @{ Name = 'SlotCount'; From = "NextSlotId=4"; To = "NextSlotId=4`rSlotCount=1"; Why = '2 SlotCount lines' }
+        @{ Name = 'SlotCount in a second [Slots]'; From = "NextSlotId=4"; To = "NextSlotId=4`r[Slots]`rSlotCount=1"; Why = '2 SlotCount lines' }
+        @{ Name = 'Spec'; From = "ActiveUntil=x"; To = "ActiveUntil=x`rSpec=mon 09:00-17:00"; Why = '2 schedule Spec lines' }
+        @{ Name = 'Spec in a second [Schedule]'; From = "NextSlotId=4"; To = "NextSlotId=4`r[ schedule ]`rspec =x"; Why = '2 schedule Spec lines' }) {
+        (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace($From, $To)) }) -join ';' | Should -Match $Why
+    }
+    It 'reads an idle config the same with every line ending the service takes' -ForEach @(@{ End = "`n" }, @{ End = "`r" }) {
+        (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace("`r`n", $End)) }).Count | Should -Be 0
+    }
+    It 'keeps a value as it stands, as the service does: a Spec of one space is not empty' {
+        (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace('Spec=', 'Spec= ')) }) -join ';' | Should -Match 'schedule Spec set'
+    }
+    It 'refuses a character the two readers could treat differently: <Name>' -ForEach @(
+        @{ Name = 'a soft hyphen before a section'; From = 'NextSlotId=4'; To = "$([char]0xAD)[Other]`r`nSlotCount=1" }
+        @{ Name = 'a zero-width space after the 0'; From = 'SlotCount=0'; To = "SlotCount=0$([char]0x200B)" }
+        @{ Name = 'a zero-width space as the Spec'; From = 'Spec='; To = "Spec=$([char]0x200B)" }
+        @{ Name = 'a Kelvin sign, which is a k when case is ignored'; From = 'NextSlotId=4'; To = "NextSlotId=4$([char]0x212A)" }
+        @{ Name = 'a vertical tab'; From = 'NextSlotId=4'; To = "NextSlotId=4$([char]0x0B)SlotCount=1" }) {
+        (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace($From, $To)) }) -join ';' | Should -Match 'may read differently'
+    }
+    It 'finds the hosts marker whatever ends its line' -ForEach @("127.0.0.1 a`r#### MonkMode Entries ####`rb", "#### MonkMode Entries ####", "a`n#### MonkMode Entries ####`n") {
+        (Get-Live @{ HostsFile = (New-File $_) }) -join ';' | Should -Match 'holds the MonkMode marker'
     }
     It 'refuses a schedule that is set, missing or there twice' -ForEach @(
         @{ To = "Spec=mon 09:00-17:00`r`n"; Why = 'schedule Spec set' }
@@ -92,10 +135,26 @@ Describe 'the live-block decision' {
 
 Describe 'the source decision' {
     It 'passes a clean repo whose door knows whatsapp' { @(Get-SourceReasons 'aaaa' $script:DoorVb @()).Count | Should -Be 0 }
-    It 'passes a door that lists the name inside its table' { @(Get-SourceReasons 'aaaa' 'N = {"youtube", "whatsapp"} '' last' @()).Count | Should -Be 0 }
-    It 'refuses a door that names whatsapp only in a comment, or only as another word: <_>' -ForEach @(
-        '    '' "whatsapp"', 'x = "a" '' "whatsapp"', '{"whatsapp.exe", "WhatsApp"}', '{"web.whatsapp.com"}', '') {
-        @(Get-SourceReasons 'aaaa' $_ @()) -join ';' | Should -Match 'does not know whatsapp'
+    It 'refuses a door with <Name>' -ForEach @(
+        @{ Name = 'no whatsapp name'; From = 'As String = "whatsapp"'; To = 'As String = "whatsapp.exe"' }
+        @{ Name = 'the name left out of its table'; From = ', WhatsAppName}'; To = '}' }
+        @{ Name = 'the name in the table only in a comment'; From = ', WhatsAppName}'; To = "} ' , WhatsAppName}" }
+        @{ Name = 'the name in the table only as text'; From = ', WhatsAppName}'; To = ', "WhatsAppName"}' }
+        @{ Name = 'no fixed app names'; From = 'Private Const WhatsAppApps'; To = "' Private Const WhatsAppApps" }
+        @{ Name = 'one app name of the two'; From = 'WhatsApp.exe,WhatsApp.Root.exe'; To = 'WhatsApp.exe' }
+        @{ Name = 'no fixed web page'; From = 'Private Const WhatsAppUrls'; To = "' Private Const WhatsAppUrls" }
+        @{ Name = 'another web page'; From = '"web.whatsapp.com"'; To = '"whatsapp.com"' }) {
+        $door = $script:DoorVb.Replace($From, $To)
+        $door | Should -Not -BeExactly $script:DoorVb
+        @(Get-SourceReasons 'aaaa' $door @()) -join ';' | Should -Match 'does not know whatsapp'
+    }
+    It 'refuses an empty door file' { @(Get-SourceReasons 'aaaa' '' @()) -join ';' | Should -Match 'does not know whatsapp' }
+    It 'refuses the old door with a line that only refuses whatsapp' {
+        $old = (Get-GitLines (Split-Path $PSScriptRoot -Parent) @('show', '4740f50:MonkMode/ArmDoor.vb')) -join "`n"
+        $check = '            If Array.IndexOf(SiteNames, w) < 0 Then'
+        $old.Contains($check) | Should -BeTrue
+        $door = $old.Replace($check, '            If w = "whatsapp" Then Return Refuse("an unknown site name")' + "`n" + $check)
+        @(Get-SourceReasons 'aaaa' $door @()) -join ';' | Should -Match 'does not know whatsapp'
     }
     It 'refuses the door of today''s base in this repo (4740f50)' {
         $old = Get-GitLines (Split-Path $PSScriptRoot -Parent) @('show', '4740f50:MonkMode/ArmDoor.vb')
@@ -107,6 +166,16 @@ Describe 'the source decision' {
         @(Get-SourceReasons 'aaaa' $script:DoorVb $null) -join ';' | Should -Match 'whether the repo is clean'
         @(Get-SourceReasons 'aaaa' $null @()) -join ';' | Should -Match 'could not be read at HEAD'
         @(Get-SourceReasons $null $null $null) -join ';' | Should -Match "repo's HEAD"
+    }
+    It 'wants a .NET 10 or later SDK: <Name>' -ForEach @(
+        @{ Name = 'one line of 8.0'; Lines = '8.0.410 [C:\dotnet\sdk]'; Want = $false }
+        @{ Name = 'one line of 10.0'; Lines = '10.0.400 [C:\dotnet\sdk]'; Want = $true }
+        @{ Name = '8.0 then 10.0'; Lines = @('8.0.422 [C:\d\sdk]', '10.0.400 [C:\d\sdk]'); Want = $true }
+        @{ Name = '8.0 and 9.0'; Lines = @('8.0.422 [C:\d\sdk]', '9.0.100 [C:\10.0\sdk]'); Want = $false }
+        @{ Name = 'one line of 11.0'; Lines = '11.0.100-preview.1 [C:\d\sdk]'; Want = $true }
+        @{ Name = 'no lines'; Lines = @(); Want = $false }
+        @{ Name = 'nothing at all'; Lines = $null; Want = $false }) {
+        Test-SdkLines $Lines | Should -BeExactly $Want
     }
     It 'refuses with no SDK to build with' {
         @(Get-Refusals (New-Readings)).Count | Should -Be 0
@@ -131,16 +200,42 @@ Describe 'readings from files' {
         $r.State | Should -Be 'Unreadable'
         $r.Error | Should -Match 'needs an administrator'
     }
+    It 'tells an install folder that is not there from one it may not look at' {
+        $top = Join-Path $script:Tmp 'shut'; $in = Join-Path $top 'MonkMode'
+        New-Item -ItemType Directory -Path $in | Out-Null
+        Get-FolderState $in | Should -BeExactly 'There'
+        Get-FolderState (Join-Path $top 'none') | Should -BeExactly 'Absent'
+        Get-FolderState (Join-Path $top 'none\MonkMode') | Should -BeExactly 'Absent'
+        # Deny this user both ways Windows has of answering: the folder itself, and its parent's list.
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($d in $in, $top) {
+            $acl = New-Object Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, 'ReadAndExecute', 'Deny')))
+            [IO.Directory]::SetAccessControl($d, $acl)
+        }
+        try { $state = Get-FolderState $in }
+        finally {
+            foreach ($d in $top, $in) {
+                $acl = New-Object Security.AccessControl.DirectorySecurity
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')))
+                [IO.Directory]::SetAccessControl($d, $acl)
+            }
+        }
+        $state | Should -BeExactly 'Unreadable'
+    }
     It 'reads each folder once, marks the service''s own and sees a backup' {
         $a = Join-Path $script:Tmp 'a'; $b = Join-Path $script:Tmp 'b'
         New-Item -ItemType Directory -Path $a, $b | Out-Null
         [IO.File]::WriteAllText((Join-Path $a 'monkmode_settings.ini'), $script:IdleIni)
         [IO.File]::WriteAllText((Join-Path $b 'monkmode_settings.ini.bak'), 'x')
+        $installDir = $b
         $c = @(Read-Configs @($a, $b) ($a.ToUpperInvariant() + '\'))
         $c.Count | Should -Be 2
         ($c | Where-Object { $_.State -eq 'Text' }).ServiceHome | Should -BeTrue
         ($c | Where-Object { $_.State -eq 'Absent' }).HasBackup | Should -BeTrue
-        @(Get-LiveBlockReasons 'Stopped' (New-File 'x') $c @()) -join ';' | Should -Match 'its backup is there'
+        ($c | Where-Object { $_.InstallHome }).State | Should -Be 'Absent'
+        @(Get-LiveBlockReasons 'Stopped' (New-File 'x') $c @() 'There') -join ';' | Should -Match 'its backup is there'
     }
     It 'finds the service folder: <Image>' -ForEach @(
         @{ Image = '"C:\Program Files\MonkMode\MonkMode_srv.exe"'; Folder = 'C:\Program Files\MonkMode' }
@@ -149,13 +244,38 @@ Describe 'readings from files' {
         @{ Image = ''; Folder = $null }) {
         Get-ImageFolder $Image | Should -Be $Folder
     }
-    It 'finds the word in a dll only as a whole literal' {
-        $lit = { param($w) [byte[]](@($w.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($w) + 0) }
-        $good = Join-Path $script:Tmp 'good.dll'; $bad = Join-Path $script:Tmp 'bad.dll'
-        [IO.File]::WriteAllBytes($good, [byte[]](@(7, 7, 7) + (& $lit 'web.whatsapp.com') + (& $lit 'whatsapp')))
-        [IO.File]::WriteAllBytes($bad, [byte[]](@(7) + (& $lit 'whatsapp.exe') + (& $lit 'WhatsApp') + (& $lit 'web.whatsapp.com')))
-        Test-DllDoorWord $good | Should -BeTrue
-        Test-DllDoorWord $bad | Should -BeFalse
+    Context 'a built door' {
+        BeforeAll {
+            function New-Dll([string[]]$Literals) {
+                $f = Join-Path $script:Tmp ([guid]::NewGuid().ToString('N') + '.dll')
+                $b = @(7, 7, 7)
+                foreach ($w in $Literals) { $b += @($w.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($w) + 0 }
+                [IO.File]::WriteAllBytes($f, [byte[]]$b)
+                $f
+            }
+        }
+        It 'knows whatsapp when it holds the name and both fixed values' {
+            Test-DllDoor (New-Dll 'web.whatsapp.com', 'WhatsApp.exe,WhatsApp.Root.exe', 'whatsapp') | Should -BeTrue
+        }
+        It 'does not when it holds only <_>' -ForEach @(
+            , @('whatsapp')
+            , @('whatsapp', 'web.whatsapp.com')
+            , @('whatsapp', 'WhatsApp.exe,WhatsApp.Root.exe')
+            , @('WhatsApp', 'web.whatsapp.com', 'WhatsApp.exe,WhatsApp.Root.exe')
+            , @('whatsapp', 'web.whatsapp.com', 'WhatsApp.exe')) {
+            Test-DllDoor (New-Dll $_) | Should -BeFalse
+        }
+        It 'is shown as yes, no, missing or unreadable' {
+            Get-DllDoorAnswer (New-Dll 'web.whatsapp.com', 'WhatsApp.exe,WhatsApp.Root.exe', 'whatsapp') 'x' | Should -BeExactly 'yes'
+            Get-DllDoorAnswer (New-Dll 'whatsapp') 'x' | Should -BeExactly 'no'
+            Get-DllDoorAnswer (Join-Path $script:Tmp 'none\monkmode.dll') 'not built yet' | Should -BeExactly 'not built yet'
+            Get-DllDoorAnswer $script:Tmp 'x' | Should -Match 'could not be read'
+        }
+        It '-Check prints it, and it never refuses' {
+            $distDir = Join-Path $script:Tmp 'nodist'; $installDir = Join-Path $script:Tmp 'noinstall'
+            (Show-Readings (New-Readings) 6>&1 | Out-String) | Should -Match 'Built door \(dist\) knows whatsapp:\s+not built yet'
+            @(Get-Refusals (New-Readings)).Count | Should -Be 0
+        }
     }
     It 'reads HEAD and a clean or dirty tree from git, and $null outside a repo' {
         $repo = Join-Path $script:Tmp 'repo'; $plain = Join-Path $script:Tmp 'plain'
@@ -216,6 +336,26 @@ Describe 'the order of an install' {
         { Invoke-Fake @((New-Readings), (New-Readings)) $_ } | Should -Throw 'boom'
         $script:Did[-1] | Should -Be 'ReleaseDoor'
     }
+    It 'says the install had finished when only the read-back fails' {
+        { Invoke-Fake @((New-Readings), (New-Readings)) 'ReadBack' } | Should -Throw '*install itself had finished*boom*'
+        $script:Did[-1] | Should -Be 'ReadBack'
+    }
+    It 'fails the read-back when icacls fails (a real icacls, on temp paths)' {
+        { Show-Permissions $script:Tmp | Out-Null } | Should -Not -Throw
+        { Show-Permissions (Join-Path $script:Tmp 'nothing here') | Out-Null } | Should -Throw '*permissions of*'
+    }
+    It 'reads a version from the file, and never starts the program' {
+        Get-VersionLine (Join-Path $env:SystemRoot 'System32\cmd.exe') | Should -Match 'cmd\.exe.*\d+\.\d+'
+        { Get-VersionLine (Join-Path $script:Tmp 'none.exe') } | Should -Throw
+        $deploySteps.ReadBack.ToString() | Should -Not -Match '&[^\r\n]*monkmode\.exe'
+    }
+    It 'holds the one door task install.ps1 registers, though another folder has a disabled one of that name' {
+        $t = { param($Path, $State) [pscustomobject]@{ TaskName = 'MonkMode-ArmDoor'; TaskPath = $Path; State = $State } }
+        @(Get-DoorTaskToHold @((& $t '\' 'Ready'), (& $t '\old\' 'Disabled'))).Count | Should -Be 1
+        @(Get-DoorTaskToHold @(& $t '\' 'Running')).Count | Should -Be 1
+        @(Get-DoorTaskToHold @(& $t '\' 'Disabled')).Count | Should -Be 0
+        @(Get-DoorTaskToHold $null).Count | Should -Be 0
+    }
     It 'is not a success when the installed files are not the build''s' {
         $a = Join-Path $script:Tmp 'built'; $b = Join-Path $script:Tmp 'inst'
         New-Item -ItemType Directory -Path $a, $b | Out-Null
@@ -240,6 +380,11 @@ Describe 'the permission box' {
     }
     It 'fails, not declines, on any other error' {
         { Invoke-ElevatedCopy 'x.ps1' { throw (New-Object ComponentModel.Win32Exception 5) } } | Should -Throw
+    }
+    It 'fails when Windows gives no exit code (exit $null would be a 0)' {
+        $gone = [pscustomobject]@{ ExitCode = $null }
+        $gone | Add-Member ScriptMethod WaitForExit { }
+        { Invoke-ElevatedCopy 'x.ps1' { $gone } } | Should -Throw '*exit code*'
     }
     It 'returns the copy''s own exit code (a real child, not elevated, no window)' {
         $child = Join-Path $script:Tmp 'child copy.ps1'
