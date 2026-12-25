@@ -26,10 +26,19 @@
 '    other verb, flag or argument, and nothing in a request is ever a path, a flag or a number
 '    the door passes on - a request names site names from the frozen table below and an end.
 '
+'    WhatsApp (25/12/2026): the name `whatsapp` is the one that is no site. It adds
+'        --apps WhatsApp.exe,WhatsApp.Root.exe --urls web.whatsapp.com
+'    between --sites and --until, both values constants below, and alone it leaves --sites out.
+'    It has no domain in the table and never gets one: a WhatsApp host in --sites cuts the
+'    WhatsApp bridge off (row 1940).
+'    Known, not changed here: `block` with --apps and no site source inherits the account's
+'    default site list when one is set (Program.vb:300-303), so a `whatsapp` request alone would
+'    then block those sites too. It can only add.
+'
 '    Request: inbox\<16 lower-case hex>.req, ASCII, <= 256 bytes, ONE line ending in \n (\r\n
 '    accepted):  v1 <site name>[ <site name>...] <YYYY-MM-DDTHH:MM>   (single spaces).
 '    Validation is a port of ~\.claude\hooks\monk-arm.js plan() (:68-92) and its table
-'    (:28-36): 1-6 distinct known names, the end a real local date and time, at least 2 minutes
+'    (:28-36): 1-7 distinct known names, the end a real local date and time, at least 2 minutes
 '    and at most 7 days ahead of the door's own clock.
 '    Result: outbox\<id>.txt, one line - `armed <end>` | `refused <short reason>` | `failed <exit code>`.
 '    The product's output for the arm (the one-time unlock code included) goes NOWHERE: the
@@ -69,18 +78,26 @@ Module ArmDoor
     Friend Const DoorErrorCode As Integer = 2
 
     ' ---- the frozen site table: monk-arm.js:28-36, names, domains and order ----
-    Private ReadOnly SiteNames As String() = {"snapchat", "tiktok", "instagram", "reddit", "x", "youtube"}
+    Private Const WhatsAppName As String = "whatsapp"
+    Private ReadOnly SiteNames As String() = {"snapchat", "tiktok", "instagram", "reddit", "x", "youtube", WhatsAppName}
     Private ReadOnly SiteDomains As String()() = {
         New String() {"snapchat.com", "snap.com"},
         New String() {"tiktok.com", "vm.tiktok.com"},
         New String() {"instagram.com"},
         New String() {"reddit.com", "old.reddit.com", "new.reddit.com", "sh.reddit.com", "np.reddit.com", "redd.it", "i.redd.it"},
         New String() {"x.com", "twitter.com"},
-        New String() {"youtube.com", "youtu.be"}
+        New String() {"youtube.com", "youtu.be"},
+        New String() {}
     }
+    ' What `whatsapp` adds instead of a domain. Constants: no request text ever reaches either flag.
+    ' Two names: the newer desktop build is reported to run as WhatsApp.Root.exe (web sources, not
+    ' read off a running app), which the kill match does not find under WhatsApp.exe. Neither
+    ' matches whatsapp-bridge.exe.
+    Private Const WhatsAppApps As String = "WhatsApp.exe,WhatsApp.Root.exe"
+    Private Const WhatsAppUrls As String = "web.whatsapp.com"
 
     ' monk-arm.js:39-43. \z, never $: .NET's $ also matches before a final \n.
-    Private Const MaxWords As Integer = 7
+    Private Const MaxWords As Integer = 8
     Private ReadOnly MinAhead As TimeSpan = TimeSpan.FromMinutes(2)
     Private ReadOnly MaxAhead As TimeSpan = TimeSpan.FromDays(7)
     Private ReadOnly WordRx As New Regex("^[a-z0-9:T-]+\z", RegexOptions.CultureInvariant)
@@ -102,7 +119,8 @@ Module ArmDoor
         Public Ok As Boolean
         Public Reason As String = ""
         Public Names As String() = New String() {}
-        Public Domains As String() = New String() {}
+        Public Domains As String() = New String() {}   ' empty for `whatsapp` alone
+        Public WhatsApp As Boolean
         Public EndWord As String = ""
     End Class
 
@@ -169,7 +187,8 @@ Module ArmDoor
                 domains.AddRange(SiteDomains(i))
             End If
         Next
-        Return New DoorPlan With {.Ok = True, .Names = ordered.ToArray(), .Domains = domains.ToArray(), .EndWord = last}
+        Return New DoorPlan With {.Ok = True, .Names = ordered.ToArray(), .Domains = domains.ToArray(),
+                                  .WhatsApp = names.Contains(WhatsAppName), .EndWord = last}
     End Function
 
     ' A request line (its line end already removed): "v1 " then plan()'s words, single spaces.
@@ -182,9 +201,13 @@ Module ArmDoor
         Return PlanWords(words, nowUtc, tz)
     End Function
 
-    ' The ONE command line a request can reach.
+    ' The ONE command line a request can reach. One arm, so the sites and WhatsApp end together.
     Friend Function BlockArgsFor(ByVal p As DoorPlan) As String()
-        Return New String() {"block", "--sites", String.Join(",", p.Domains), "--until", p.EndWord}
+        Dim args As New List(Of String) From {"block"}
+        If p.Domains.Length > 0 Then args.AddRange({"--sites", String.Join(",", p.Domains)})
+        If p.WhatsApp Then args.AddRange({"--apps", WhatsAppApps, "--urls", WhatsAppUrls})
+        args.AddRange({"--until", p.EndWord})
+        Return args.ToArray()
     End Function
 
     ' ---- inbox entries ----
