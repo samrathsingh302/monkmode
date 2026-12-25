@@ -158,6 +158,27 @@ public class UrlFixedPointTests : IDisposable
         Assert.Single(sent);
     }
 
+    [Fact]
+    public void AHashInTheInstalledFolder_DoesNotLoop()
+    {
+        var folder = Path.Combine(dir, "MM#Test");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "blocked.html"), "<!DOCTYPE html>");
+        var ini = Config("web.whatsapp.com|" + folder[0]);
+        Beat(ini, "https://web.whatsapp.com/", folder);
+        var target = Assert.Single(sent);
+        Assert.Contains("/MM%23Test/blocked.html#h=web.whatsapp.com", target);
+        var bare = target.Substring("file:///".Length);
+        var decoded = Uri.UnescapeDataString(bare);
+        foreach (var shown in new[] { bare, decoded, decoded.Replace('/', '\\') })
+        {
+            Assert.False(Beat(ini, shown, folder).Performed, shown);
+            // Backslashes can already stop URL matching before WatchStep reaches the guard.
+            Assert.True(mm_notify.UrlWatch.IsBlockPageAddress(shown, folder), shown);
+        }
+        Assert.Single(sent);
+    }
+
     // ---------------------------------------------------------------
     // Everything that keeps today's answer
     // ---------------------------------------------------------------
@@ -175,6 +196,19 @@ public class UrlFixedPointTests : IDisposable
     public void ATargetThatIsNotAHit_AndALocalFile_KeepTheirExactTarget(string patterns, string omnibox, string expected)
     {
         Assert.Equal(expected, Beat(Config(patterns), omnibox).Target);
+        Assert.Equal(new[] { expected }, sent);
+    }
+
+    [Theory]
+    [InlineData("monkmode", "C:/Program Files%2FMonkMode/blocked.html", "https://c/")]
+    [InlineData("c", "C:/Program Files/MonkMode/blocked.html/child", "https://c/")]
+    [InlineData("c", "C:/Program Files/MonkMode/blocked.html.bak", "https://c/")]
+    [InlineData("d", "D:/Program Files/MonkMode/blocked.html", "https://d/")]
+    [InlineData("c", "C:/Program Files/MonkMode", "https://c/")]
+    public void OtherLocalPaths_KeepTheirExactTarget(string pattern, string shown, string expected)
+    {
+        var outcome = Beat(Config(pattern), shown, @"C:\Program Files\MonkMode");
+        Assert.Equal(expected, outcome.Target);
         Assert.Equal(new[] { expected }, sent);
     }
 
