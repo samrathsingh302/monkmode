@@ -917,19 +917,28 @@ Friend Module UrlWatch
         Return c >= "a"c AndAlso c <= "z"c AndAlso s(1) = ":"c AndAlso (s(2) = "/"c OrElse s(2) = "\"c)
     End Function
 
-    '    Is this omnibox text the block page itself, shown without its file:/// scheme? Its path
-    '    can hold a pattern ("c/", a folder name), and a hit on it would loop. Exact file only,
-    '    so no other address is ever let off. Pure; never throws.
+    '    Recognize the installed block page without file:/// so a hit on its path cannot loop.
+    '    Split before decoding so %2F cannot create a separator. Strip a query or fragment
+    '    only from the last part because folder names can contain #. Pure and never throws.
     Friend Function IsBlockPageAddress(ByVal raw As String, ByVal exeFolder As String) As Boolean
         Try
-            If String.IsNullOrEmpty(exeFolder) OrElse Not LooksLikeLocalPath(raw) Then Return False
-            Dim shown As String = raw.Trim()
-            Dim cut As Integer = FirstIndexOfAny(shown, "?"c, "#"c)
-            If cut >= 0 Then shown = shown.Substring(0, cut)
+            If Not LooksLikeLocalPath(raw) OrElse String.IsNullOrEmpty(exeFolder) Then Return False
+            Dim shown As String = raw.Trim().Replace("\"c, "/"c)
             Dim page As String = System.IO.Path.Combine(exeFolder, BlockPageFileName).Replace("\"c, "/"c)
-            ' Shown encoded or already decoded: a folder name may itself hold a "%20", so both are tried.
-            Return String.Equals(shown.Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase) OrElse
-                   String.Equals(Uri.UnescapeDataString(shown).Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase)
+            Dim expected As String() = page.Split("/"c)
+            Dim parts As String() = shown.Split("/"c, expected.Length)
+            If parts.Length <> expected.Length Then Return False
+
+            Dim last As Integer = parts.Length - 1
+            Dim cut As Integer = FirstIndexOfAny(parts(last), "?"c, "#"c)
+            If cut >= 0 Then parts(last) = parts(last).Substring(0, cut)
+
+            For i As Integer = 0 To last
+                ' Try the displayed text first in case the name literally contains an escape like %20.
+                If String.Equals(parts(i), expected(i), StringComparison.OrdinalIgnoreCase) Then Continue For
+                If Not String.Equals(Uri.UnescapeDataString(parts(i)), expected(i), StringComparison.OrdinalIgnoreCase) Then Return False
+            Next
+            Return True
         Catch ex As Exception
             Return False
         End Try
