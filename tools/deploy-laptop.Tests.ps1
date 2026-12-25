@@ -9,7 +9,17 @@ BeforeAll {
     $script:Tmp = Join-Path ([IO.Path]::GetTempPath()) ('deploy laptop ' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $script:Tmp | Out-Null
 
-    $script:IdleIni = "[Time]`r`nUntil=abc`r`n[Schedule]`r`nSpec=`r`nActiveUntil=x`r`n[Slots]`r`nSlotCount=0`r`nNextSlotId=4`r`n"
+    # Idle fields after PersistZeroSlotConfigAt / NeutraliseV9Residual and MarkDoneAt
+    # (Service1.vb). Leave out machine-specific encrypted fields and the MAC.
+    $script:IdleIni = @(
+        '[Process]', 'List=null'
+        '[User]', 'CustomSites=null', 'Done=yes'
+        '[Time]', 'CoolOffUntil='
+        '[Slots]', 'SlotCount=0', 'NextSlotId=4'
+        '[Guard]', 'HoldUntil=', 'ArmedCount=0'
+        '[Schedule]', 'Spec=', 'ActiveUntil=', ''
+    ) -join "`r`n"
+    $script:WindowIni = $script:IdleIni.Replace('ActiveUntil=', 'ActiveUntil=YWJjZGVmZ2hpamtsbW5vcA==')
     # The four lines piece A's ArmDoor.vb arms WhatsApp with, as they stand there (ce68f67).
     $script:DoorVb = @(
         "    ' a comment"
@@ -31,7 +41,7 @@ BeforeAll {
     }
     function New-Readings([hashtable]$Over = @{}) {
         $v = @{ ServiceStatus = 'Stopped'; HostsFile = (New-File 'x'); Configs = @(New-Config $script:IdleIni); Running = @(); InstallFolder = 'There'
-                Head = 'aaaa'; HeadLine = 'aaaa x'; DoorSource = $script:DoorVb; Status = @(); HasSdk = $true }
+                Head = 'aaaa'; HeadLine = 'aaaa x'; PieceA = 'yes'; DoorSource = $script:DoorVb; Status = @(); HasSdk = $true }
         foreach ($k in $Over.Keys) { $v[$k] = $Over[$k] }
         [pscustomobject]$v
     }
@@ -49,6 +59,12 @@ Describe 'the live-block decision' {
     }
     It 'refuses no service and no config when the install folder reads <_>' -ForEach @('There', 'Unreadable', 'absent', '') {
         (Get-Live @{ ServiceStatus = 'Absent'; Configs = @(New-Config $null 'Absent' $false); InstallFolder = $_ }) -join ';' | Should -Match 'install folder'
+    }
+    It 'refuses folder state <_> even with a readable idle config in the stopped service home' -ForEach @('Unreadable', 'unknown', '') {
+        (Get-Live @{ InstallFolder = $_ }) -join ';' | Should -Match 'install folder .*could not be read'
+    }
+    It 'refuses an unreadable install folder even during an interrupted install' {
+        (Get-Live @{ InstallFolder = 'Unreadable'; ServiceStatus = 'Absent'; Configs = @(New-Config $script:IdleIni 'Text' $false) }) -join ';' | Should -Match 'install folder'
     }
     It 'does not let a clean config elsewhere stand in for the install folder''s missing one' {
         $dist = New-Config $script:IdleIni 'Text' $false $false $false
@@ -71,6 +87,13 @@ Describe 'the live-block decision' {
     It 'refuses SlotCount <Value>' -ForEach @(@{ Value = '1' }, @{ Value = '-1' }, @{ Value = '' }, @{ Value = 'abc' }, @{ Value = '00' }, @{ Value = '0x' }) {
         (Get-Live @{ Configs = @(New-Config ($script:IdleIni -replace 'SlotCount=0', "SlotCount=$Value")) }) -join ';' | Should -Match 'not 0'
     }
+    It 'refuses a counted <Name> slot even with no global schedule' -ForEach @(
+        @{ Name = 'running'; Fields = 'Until=YWJjZA==' }
+        @{ Name = 'pending'; Fields = "StartAt=YWJjZA==`r`nUntil=" }
+        @{ Name = 'scheduled'; Fields = 'ScheduleSpec=v2;12345:0900-1700;sites=x.com;apps=' }) {
+        $ini = $script:IdleIni.Replace('SlotCount=0', 'SlotCount=1') + "[Slot1]`r`nId=3`r`n$Fields`r`n"
+        (Get-Live @{ Configs = @(New-Config $ini) }) -join ';' | Should -Match "SlotCount '1'"
+    }
     It 'refuses a config whose SlotCount is missing, twice, commented out or in another section' -ForEach @(
         @{ From = "SlotCount=0`r`n"; To = '' }
         @{ From = "SlotCount=0`r`n"; To = "SlotCount=0`r`nSlotCount=2`r`n" }
@@ -83,7 +106,7 @@ Describe 'the live-block decision' {
     It 'sees an armed config behind a lone CR: <Name>' -ForEach @(
         @{ Name = 'SlotCount'; From = "NextSlotId=4"; To = "NextSlotId=4`rSlotCount=1"; Why = '2 SlotCount lines' }
         @{ Name = 'SlotCount in a second [Slots]'; From = "NextSlotId=4"; To = "NextSlotId=4`r[Slots]`rSlotCount=1"; Why = '2 SlotCount lines' }
-        @{ Name = 'Spec'; From = "ActiveUntil=x"; To = "ActiveUntil=x`rSpec=mon 09:00-17:00"; Why = '2 schedule Spec lines' }
+        @{ Name = 'Spec'; From = "ActiveUntil="; To = "ActiveUntil=`rSpec=mon 09:00-17:00"; Why = '2 schedule Spec lines' }
         @{ Name = 'Spec in a second [Schedule]'; From = "NextSlotId=4"; To = "NextSlotId=4`r[ schedule ]`rspec =x"; Why = '2 schedule Spec lines' }) {
         (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace($From, $To)) }) -join ';' | Should -Match $Why
     }
@@ -105,10 +128,48 @@ Describe 'the live-block decision' {
         (Get-Live @{ HostsFile = (New-File $_) }) -join ';' | Should -Match 'holds the MonkMode marker'
     }
     It 'refuses a schedule that is set, missing or there twice' -ForEach @(
-        @{ To = "Spec=mon 09:00-17:00`r`n"; Why = 'schedule Spec set' }
+        @{ To = "Spec=v2;12345:0900-1700;sites=x.com;apps=`r`n"; Why = 'schedule Spec set' }
         @{ To = ''; Why = 'Spec lines, not one' }
         @{ To = "Spec=`r`nSpec=x`r`n"; Why = 'Spec lines, not one' }) {
         (Get-Live @{ Configs = @(New-Config $script:IdleIni.Replace("Spec=`r`n", $To)) }) -join ';' | Should -Match $Why
+    }
+    It 'allows an omitted ActiveUntil before any window has opened, with zero slots and an empty Spec' {
+        $ini = $script:IdleIni.Replace("ActiveUntil=`r`n", '')
+        (Get-Live @{ Configs = @(New-Config $ini) }).Count | Should -Be 0
+    }
+    It 'refuses a window after schedule clear with zero slots and no running service' {
+        $why = (Get-Live @{ Configs = @(New-Config $script:WindowIni) }) -join ';'
+        $why | Should -Match 'ActiveUntil is set.*Wait for the service to clear it\. Never edit the file'
+    }
+    It 'refuses an open window with an unreadable HighWater' {
+        $ini = $script:WindowIni.Replace('[Time]', "[Time]`r`nHighWater=garbled")
+        (Get-Live @{ Configs = @(New-Config $ini) }) -join ';' | Should -Match 'ActiveUntil is set'
+    }
+    It 'refuses a recurring schedule between windows, including before the first window' {
+        $ini = $script:IdleIni.Replace('Spec=', 'Spec=v2;12345:0900-1700;sites=x.com;apps=')
+        foreach ($text in $ini, $ini.Replace("ActiveUntil=`r`n", '')) {
+            (Get-Live @{ Configs = @(New-Config $text) }) -join ';' | Should -Match 'schedule Spec set'
+        }
+    }
+    It 'refuses <Name> without trying to decide expiry itself' -ForEach @(
+        @{ Name = 'garbled deadline'; Value = 'not a date or ciphertext' }
+        @{ Name = 'apparently expired deadline'; Value = '1970-01-01 00:00:00' }
+        @{ Name = 'one space'; Value = ' ' }
+        @{ Name = 'one tab'; Value = "`t" }
+        @{ Name = 'padded key and opaque value'; Value = 'x==' }) {
+        $ini = $script:IdleIni.Replace('ActiveUntil=', " activeuntil =$Value")
+        (Get-Live @{ Configs = @(New-Config $ini) }) -join ';' | Should -Match 'ActiveUntil is set'
+    }
+    It 'refuses repeated ActiveUntil even if the last line is empty' -ForEach @(
+        @{ Lines = "ActiveUntil=`r`nActiveUntil=" }
+        @{ Lines = "ActiveUntil=x`r[ schedule ]`rACTIVEUNTIL=" }
+        @{ Lines = "ActiveUntil=`nActiveUntil=x" }) {
+        $ini = $script:IdleIni.Replace('ActiveUntil=', $Lines)
+        (Get-Live @{ Configs = @(New-Config $ini) }) -join ';' | Should -Match 'ActiveUntil is repeated'
+    }
+    It 'refuses a window in the second config even when the first is idle' {
+        $dist = New-Config $script:WindowIni 'Text' $false $false $false
+        (Get-Live @{ Configs = @((New-Config $script:IdleIni), $dist) }) -join ';' | Should -Match 'ActiveUntil is set'
     }
     It 'refuses a config that is unreadable, empty or holds NULs' {
         (Get-Live @{ Configs = @(New-Config $null 'Unreadable') }) -join ';' | Should -Match 'could not be read'
@@ -134,7 +195,18 @@ Describe 'the live-block decision' {
 }
 
 Describe 'the source decision' {
-    It 'passes a clean repo whose door knows whatsapp' { @(Get-SourceReasons 'aaaa' $script:DoorVb @()).Count | Should -Be 0 }
+    It 'requires the reviewed Piece A commit' {
+        $pieceACommit | Should -BeExactly 'ce68f6780c4e853f6eeb825b20415b9315c3e832'
+        @(Get-SourceReasons 'aaaa' $script:DoorVb @() 'yes').Count | Should -Be 0
+    }
+    It 'refuses declarations and the old cap when ancestry is <State>' -ForEach @(
+        @{ State = 'no'; Why = 'does not contain Piece A' }
+        @{ State = 'unreadable'; Why = 'could not verify' }
+        @{ State = $null; Why = 'could not verify' }) {
+        $partial = $script:DoorVb + "`n    Private Const MaxWords As Integer = 7"
+        Test-SourceDoor $partial | Should -BeTrue
+        @(Get-Refusals (New-Readings @{ DoorSource = $partial; PieceA = $State })) -join ';' | Should -Match $Why
+    }
     It 'refuses a door with <Name>' -ForEach @(
         @{ Name = 'no whatsapp name'; From = 'As String = "whatsapp"'; To = 'As String = "whatsapp.exe"' }
         @{ Name = 'the name left out of its table'; From = ', WhatsAppName}'; To = '}' }
@@ -146,26 +218,26 @@ Describe 'the source decision' {
         @{ Name = 'another web page'; From = '"web.whatsapp.com"'; To = '"whatsapp.com"' }) {
         $door = $script:DoorVb.Replace($From, $To)
         $door | Should -Not -BeExactly $script:DoorVb
-        @(Get-SourceReasons 'aaaa' $door @()) -join ';' | Should -Match 'does not know whatsapp'
+        @(Get-SourceReasons 'aaaa' $door @() 'yes') -join ';' | Should -Match 'lacks the expected WhatsApp declarations'
     }
-    It 'refuses an empty door file' { @(Get-SourceReasons 'aaaa' '' @()) -join ';' | Should -Match 'does not know whatsapp' }
+    It 'refuses an empty door file' { @(Get-SourceReasons 'aaaa' '' @() 'yes') -join ';' | Should -Match 'lacks the expected WhatsApp declarations' }
     It 'refuses the old door with a line that only refuses whatsapp' {
         $old = (Get-GitLines (Split-Path $PSScriptRoot -Parent) @('show', '4740f50:MonkMode/ArmDoor.vb')) -join "`n"
         $check = '            If Array.IndexOf(SiteNames, w) < 0 Then'
         $old.Contains($check) | Should -BeTrue
         $door = $old.Replace($check, '            If w = "whatsapp" Then Return Refuse("an unknown site name")' + "`n" + $check)
-        @(Get-SourceReasons 'aaaa' $door @()) -join ';' | Should -Match 'does not know whatsapp'
+        @(Get-SourceReasons 'aaaa' $door @() 'yes') -join ';' | Should -Match 'lacks the expected WhatsApp declarations'
     }
     It 'refuses the door of today''s base in this repo (4740f50)' {
         $old = Get-GitLines (Split-Path $PSScriptRoot -Parent) @('show', '4740f50:MonkMode/ArmDoor.vb')
         $old.Count | Should -BeGreaterThan 100
-        @(Get-SourceReasons 'aaaa' ($old -join "`n") @()) -join ';' | Should -Match 'does not know whatsapp'
+        @(Get-SourceReasons 'aaaa' ($old -join "`n") @() 'yes') -join ';' | Should -Match 'lacks the expected WhatsApp declarations'
     }
     It 'refuses a dirty repo, and anything git could not say' {
-        @(Get-SourceReasons 'aaaa' $script:DoorVb @(' M MonkMode/ArmDoor.vb')) -join ';' | Should -Match 'uncommitted changes.*ArmDoor'
-        @(Get-SourceReasons 'aaaa' $script:DoorVb $null) -join ';' | Should -Match 'whether the repo is clean'
-        @(Get-SourceReasons 'aaaa' $null @()) -join ';' | Should -Match 'could not be read at HEAD'
-        @(Get-SourceReasons $null $null $null) -join ';' | Should -Match "repo's HEAD"
+        @(Get-SourceReasons 'aaaa' $script:DoorVb @(' M MonkMode/ArmDoor.vb') 'yes') -join ';' | Should -Match 'uncommitted changes.*ArmDoor'
+        @(Get-SourceReasons 'aaaa' $script:DoorVb $null 'yes') -join ';' | Should -Match 'whether the repo is clean'
+        @(Get-SourceReasons 'aaaa' $null @() 'yes') -join ';' | Should -Match 'could not be read at HEAD'
+        @(Get-SourceReasons $null $null $null $null) -join ';' | Should -Match "repo's HEAD"
     }
     It 'wants a .NET 10 or later SDK: <Name>' -ForEach @(
         @{ Name = 'one line of 8.0'; Lines = '8.0.410 [C:\dotnet\sdk]'; Want = $false }
@@ -173,9 +245,37 @@ Describe 'the source decision' {
         @{ Name = '8.0 then 10.0'; Lines = @('8.0.422 [C:\d\sdk]', '10.0.400 [C:\d\sdk]'); Want = $true }
         @{ Name = '8.0 and 9.0'; Lines = @('8.0.422 [C:\d\sdk]', '9.0.100 [C:\10.0\sdk]'); Want = $false }
         @{ Name = 'one line of 11.0'; Lines = '11.0.100-preview.1 [C:\d\sdk]'; Want = $true }
+        @{ Name = 'a path with spaces'; Lines = '10.0.400 [C:\Program Files\dotnet\sdk]'; Want = $true }
+        @{ Name = 'bad version'; Lines = '10.bad'; Want = $false }
+        @{ Name = 'missing patch'; Lines = '10.0 [C:\d\sdk]'; Want = $false }
+        @{ Name = 'missing directory'; Lines = '10.0.400'; Want = $false }
+        @{ Name = 'empty directory'; Lines = '10.0.400 []'; Want = $false }
+        @{ Name = 'trailing noise'; Lines = '10.0.400 [C:\d\sdk] bad'; Want = $false }
+        @{ Name = 'overflow'; Lines = '999999999999.0.400 [C:\d\sdk]'; Want = $false }
+        @{ Name = 'patch overflow'; Lines = '10.0.999999999999 [C:\d\sdk]'; Want = $false }
+        @{ Name = 'unexpected first line'; Lines = @('warning', '10.0.400 [C:\d\sdk]'); Want = $false }
+        @{ Name = 'unexpected last line'; Lines = @('10.0.400 [C:\d\sdk]', '10.bad'); Want = $false }
+        @{ Name = 'blank last line'; Lines = @('10.0.400 [C:\d\sdk]', ''); Want = $false }
         @{ Name = 'no lines'; Lines = @(); Want = $false }
         @{ Name = 'nothing at all'; Lines = $null; Want = $false }) {
-        Test-SdkLines $Lines | Should -BeExactly $Want
+        Test-SdkLines $Lines 0 | Should -BeExactly $Want
+    }
+    It 'refuses a compatible listing without a successful exit' {
+        Test-SdkLines '10.0.400 [C:\dotnet\sdk]' 1 | Should -BeFalse
+        Test-SdkLines '10.0.400 [C:\dotnet\sdk]' $null | Should -BeFalse
+    }
+    It 'only tries the next dotnet after a successful empty listing: <Name>' -ForEach @(
+        @{ Name = 'runtime only'; Line = ''; Code = 0; Want = $true }
+        @{ Name = 'incompatible SDK'; Line = '8.0.410 [C:\d\sdk]'; Code = 0; Want = $false }
+        @{ Name = 'failed after valid output'; Line = '10.0.400 [C:\d\sdk]'; Code = 1; Want = $false }
+        @{ Name = 'failed without output'; Line = ''; Code = 1; Want = $false }
+        @{ Name = 'unknown output'; Line = 'unrecognised'; Code = 0; Want = $false }) {
+        $first = Join-Path $script:Tmp 'first.cmd'
+        $second = Join-Path $script:Tmp 'second.cmd'
+        $output = if ($Line) { "@echo $Line" } else { '' }
+        [IO.File]::WriteAllText($first, "$output`r`n@exit /b $Code`r`n")
+        [IO.File]::WriteAllText($second, "@echo 10.0.400 [C:\d\sdk]`r`n@exit /b 0`r`n")
+        Test-BuildSdk @($first, $second) | Should -BeExactly $Want
     }
     It 'refuses with no SDK to build with' {
         @(Get-Refusals (New-Readings)).Count | Should -Be 0
@@ -199,6 +299,12 @@ Describe 'readings from files' {
         $r = Read-TextFile $script:Tmp
         $r.State | Should -Be 'Unreadable'
         $r.Error | Should -Match 'needs an administrator'
+    }
+    It 'refuses a folder read that fails even when the config was readable' {
+        # A NUL makes GetAttributes fail without needing to change the temporary folder ACL.
+        $folder = Get-FolderState "$script:Tmp`0"
+        $folder | Should -BeExactly 'Unreadable'
+        (Get-Live @{ InstallFolder = $folder }) -join ';' | Should -Match 'install folder .*could not be read'
     }
     It 'tells an install folder that is not there from one it may not look at' {
         $top = Join-Path $script:Tmp 'shut'; $in = Join-Path $top 'MonkMode'
@@ -273,23 +379,45 @@ Describe 'readings from files' {
         }
         It '-Check prints it, and it never refuses' {
             $distDir = Join-Path $script:Tmp 'nodist'; $installDir = Join-Path $script:Tmp 'noinstall'
-            (Show-Readings (New-Readings) 6>&1 | Out-String) | Should -Match 'Built door \(dist\) knows whatsapp:\s+not built yet'
+            $shown = Show-Readings (New-Readings) 6>&1 | Out-String
+            $shown | Should -Match 'Built door \(dist\) WhatsApp literals:\s+not built yet'
+            $shown | Should -Match 'HEAD contains WhatsApp Piece A:\s+yes'
+            $shown | Should -Match 'schedule Spec empty, schedule ActiveUntil empty'
             @(Get-Refusals (New-Readings)).Count | Should -Be 0
         }
     }
-    It 'reads HEAD and a clean or dirty tree from git, and $null outside a repo' {
-        $repo = Join-Path $script:Tmp 'repo'; $plain = Join-Path $script:Tmp 'plain'
-        New-Item -ItemType Directory -Path $repo, $plain | Out-Null
+    It 'reads HEAD and a clean or dirty tree from git, and $null for an unreadable repo' {
+        $repo = Join-Path $script:Tmp 'repo'; $missing = Join-Path $script:Tmp 'missing-repo'
+        New-Item -ItemType Directory -Path $repo | Out-Null
         $ErrorActionPreference = 'Continue'
         & git init -q $repo
+        $LASTEXITCODE | Should -Be 0
+        Test-Path -LiteralPath (Join-Path $repo '.git') | Should -BeTrue
         & git -C $repo -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c core.hooksPath=none commit -q --allow-empty -m x
-        (Get-GitLines $repo @('rev-parse', 'HEAD'))[0] | Should -Match '^[0-9a-f]{40}$'
+        $head = (Get-GitLines $repo @('rev-parse', 'HEAD'))[0]
+        $head | Should -Match '^[0-9a-f]{40}$'
+        # The isolated repo lacks Piece A. Its own HEAD, used as the target, is an ancestor of itself.
+        Get-PieceAState $repo $head | Should -BeExactly 'unreadable'
+        $pieceACommit = $head
+        Get-PieceAState $repo $head | Should -BeExactly 'yes'
         $clean = Get-GitLines $repo @('status', '--porcelain')
         $null -eq $clean | Should -BeFalse
         $clean.Count | Should -Be 0
         [IO.File]::WriteAllText((Join-Path $repo 'new.vb'), 'x')
         (Get-GitLines $repo @('status', '--porcelain')).Count | Should -Be 1
-        $null -eq (Get-GitLines $plain @('rev-parse', 'HEAD')) | Should -BeTrue
+        $null -eq (Get-GitLines $missing @('rev-parse', 'HEAD')) | Should -BeTrue
+    }
+    It 'asks git about Piece A and the resolved HEAD, mapping exit <Code> to <State>' -ForEach @(
+        @{ Code = 0; State = 'yes' }
+        @{ Code = 1; State = 'no' }
+        @{ Code = 128; State = 'unreadable' }
+        @{ Code = -1; State = 'unreadable' }) {
+        function git {
+            $script:GitArgs = $args
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value $Code
+        }
+        Get-PieceAState $script:Tmp 'abc123' | Should -BeExactly $State
+        $script:GitArgs -join ' ' | Should -BeExactly "--no-optional-locks -C $script:Tmp merge-base --is-ancestor $pieceACommit abc123"
     }
     It 'keeps its log out of git' {
         & git -C (Split-Path $PSScriptRoot -Parent) check-ignore -q tools/obj/deploy-laptop.log
@@ -323,8 +451,16 @@ Describe 'the order of an install' {
         Invoke-Fake @((New-Readings @{ ServiceStatus = 'Running' })) | Should -Be 2
         $script:Did -join ' ' | Should -Be 'Read'
     }
+    It 'refuses a window surviving schedule clear before building or on the second read' {
+        $window = New-Readings @{ Configs = @(New-Config $script:WindowIni) }
+        Invoke-Fake @($window) | Should -Be 2
+        $script:Did -join ' ' | Should -Be 'Read'
+        Invoke-Fake @((New-Readings), $window) | Should -Be 2
+        $script:Did -join ' ' | Should -Be 'Read Build HoldDoor Read ReleaseDoor'
+    }
     It 'stops before the first change when a block goes live, or HEAD moves, during the build' -ForEach @(
-        @{ Over = @{ ServiceStatus = 'Running' } }, @{ Over = @{ Running = @('monkmode') } }, @{ Over = @{ Head = 'bbbb' } }) {
+        @{ Over = @{ ServiceStatus = 'Running' } }, @{ Over = @{ Running = @('monkmode') } }, @{ Over = @{ Head = 'bbbb' } }
+        @{ Over = @{ PieceA = 'unreadable' } }) {
         Invoke-Fake @((New-Readings), (New-Readings $Over)) | Should -Be 2
         $script:Did -join ' ' | Should -Be 'Read Build HoldDoor Read ReleaseDoor'
     }

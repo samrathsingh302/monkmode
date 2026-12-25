@@ -54,8 +54,10 @@ $configName  = 'monkmode_settings.ini'
 $hostsMarker = '#### MonkMode Entries ####'
 $productExes = @('monkmode', 'MonkMode_srv', 'mm_notify', 'mm_guard')
 
-# What a door that arms WhatsApp holds: the request word, and the two fixed values it arms with
+# The accepted Piece A commit is required. These literals are additional checks only:
+# the request word and the two fixed values the door arms with
 # (MonkMode/ArmDoor.vb: WhatsAppName, WhatsAppApps, WhatsAppUrls).
+$pieceACommit = 'ce68f6780c4e853f6eeb825b20415b9315c3e832'
 $doorWord = 'whatsapp'
 $doorApps = 'WhatsApp.exe,WhatsApp.Root.exe'
 $doorUrls = 'web.whatsapp.com'
@@ -109,8 +111,10 @@ function Get-LiveBlockReasons {
     if ($ServiceStatus -cne 'Absent' -and @($Configs | Where-Object { $_.ServiceHome }).Count -eq 0) {
         "the $serviceName service is registered but its folder could not be read, so its config was not checked"
     }
-    if ($InstallFolder -cne 'Absent' -and @($Configs | Where-Object { $_.InstallHome -and $_.State -cne 'Absent' }).Count -eq 0) {
-        "the install folder $installDir $(if ($InstallFolder -ceq 'There') { 'is there but holds no config' } else { 'could not be looked at' }): cannot tell whether a block is live"
+    if (@('Absent', 'There') -cnotcontains $InstallFolder) {
+        "the install folder $installDir could not be read: cannot tell whether a block is live"
+    } elseif ($InstallFolder -ceq 'There' -and @($Configs | Where-Object { $_.InstallHome -and $_.State -cne 'Absent' }).Count -eq 0) {
+        "the install folder $installDir is there but holds no config: cannot tell whether a block is live"
     }
     foreach ($c in @($Configs | Where-Object { $_ })) {
         if ($c.State -ceq 'Absent') {
@@ -134,6 +138,13 @@ function Get-LiveBlockReasons {
         $specs = @(Get-IniValues $c.Text 'Schedule' 'Spec')
         if ($specs.Count -ne 1) { "$($c.Path) has $($specs.Count) schedule Spec lines, not one: cannot tell whether a schedule is set" }
         elseif ($specs[0] -cne '') { "$($c.Path) has a schedule Spec set" }
+        # AnythingArmed also counts a window surviving schedule --clear. WriteScheduleConfig
+        # omits ActiveUntil before the first window. Only the service decides when it expires.
+        $deadlines = @(Get-IniValues $c.Text 'Schedule' 'ActiveUntil')
+        if ($deadlines.Count -gt 1 -or ($deadlines.Count -eq 1 -and $deadlines[0].Length -gt 0)) {
+            $why = if ($deadlines.Count -gt 1) { 'is repeated' } else { 'is set' }
+            "$($c.Path) schedule ActiveUntil $why. A window may still be open. Wait for the service to clear it. Never edit the file."
+        }
     }
 
     if ($null -eq $Running) { "the running programs could not be listed: cannot tell whether a block is live" }
@@ -156,14 +167,23 @@ function Test-SourceDoor {
     return $true
 }
 
-# Can this list of SDKs ("10.0.400 [folder]" a line) build the .NET 10 projects? Line by line on
-# purpose: -match on a list filters it, but on the one string a single line gives, it is a yes or no.
+# Validate the entire listing, even after finding a compatible SDK. Accept release and
+# prerelease SDK versions followed by the bracketed Windows directory.
 function Test-SdkLines {
-    param([string[]]$Lines)
+    param([string[]]$Lines, $ExitCode)
+    if ($ExitCode -isnot [int] -or $ExitCode -ne 0) { return $false }
+    $number = '(?:0|[1-9][0-9]*)'
+    $version = "($number\.$number\.$number)"
+    $prerelease = '(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+    $folder = '\[(?:[A-Za-z]:\\|\\\\)[^\[\]\r\n]+\]'
+    $compatible = $false
     foreach ($line in $Lines) {
-        if ($line -match '^\s*(\d+)\.' -and [int]$Matches[1] -ge 10) { return $true }
+        if ($line -cnotmatch "\A$version$prerelease $folder\z") { return $false }
+        $parsed = $null
+        if (-not [version]::TryParse($Matches[1], [ref]$parsed)) { return $false }
+        if ($parsed.Major -ge 10) { $compatible = $true }
     }
-    return $false
+    return $compatible
 }
 
 # The arm door's task, when it is there and has to be held off. Only the one install.ps1 registers, in
@@ -174,12 +194,14 @@ function Get-DoorTaskToHold {
 }
 
 # Is what a build would take from this repo the committed door that knows whatsapp?
-# $Head/$DoorSource/$Status are $null when git could not say.
+# The ancestry reading is independent of the declarations. Only a confirmed yes passes.
 function Get-SourceReasons {
-    param($Head, $DoorSource, $Status)
+    param($Head, $DoorSource, $Status, [string]$PieceA)
     if (-not $Head) { "git could not read this repo's HEAD"; return }
+    if ($PieceA -ceq 'no') { "HEAD does not contain Piece A ($pieceACommit). Merge and pull it first." }
+    elseif ($PieceA -cne 'yes') { "git could not verify whether HEAD contains Piece A ($pieceACommit)" }
     if ($null -eq $DoorSource) { "MonkMode/ArmDoor.vb could not be read at HEAD" }
-    elseif (-not (Test-SourceDoor $DoorSource)) { "the door at HEAD does not know whatsapp (MonkMode/ArmDoor.vb): merge and pull that first" }
+    elseif (-not (Test-SourceDoor $DoorSource)) { "MonkMode/ArmDoor.vb at HEAD lacks the expected WhatsApp declarations" }
     if ($null -eq $Status) { "git could not say whether the repo is clean" }
     elseif (@($Status).Count -gt 0) { "the repo has uncommitted changes, so a build would not be HEAD: $((@($Status) | ForEach-Object { $_.Trim() }) -join '; ')" }
 }
@@ -188,8 +210,8 @@ function Get-SourceReasons {
 function Get-Refusals {
     param($Readings)
     Get-LiveBlockReasons $Readings.ServiceStatus $Readings.HostsFile $Readings.Configs $Readings.Running $Readings.InstallFolder
-    Get-SourceReasons $Readings.Head $Readings.DoorSource $Readings.Status
-    if (-not $Readings.HasSdk) { "no dotnet with a .NET 10 (or later) SDK was found, so nothing could be built" }
+    Get-SourceReasons $Readings.Head $Readings.DoorSource $Readings.Status $Readings.PieceA
+    if (-not $Readings.HasSdk) { "could not confirm a .NET 10 or later SDK from dotnet --list-sdks" }
 }
 
 # The folder of a service's ImagePath, or $null when it is not understood.
@@ -276,6 +298,35 @@ function Get-GitLines {
     return , $out
 }
 
+# Pin the comparison and the source reading to the same resolved HEAD. Unlike other
+# git commands here, merge-base distinguishes a negative answer from a read failure.
+function Get-PieceAState {
+    param([string]$Repo, [string]$Head)
+    if (-not $Head) { return 'unreadable' }
+    $ErrorActionPreference = 'Stop'
+    try {
+        & git --no-optional-locks -C $Repo merge-base --is-ancestor $pieceACommit $Head 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return 'yes' }
+        if ($LASTEXITCODE -eq 1) { return 'no' }
+    } catch { return 'unreadable' }
+    return 'unreadable'
+}
+
+# As in build-dist.ps1, the first dotnet with SDKs wins. Only a successful empty
+# listing permits trying the next candidate. Never hide a failure behind a fallback.
+function Test-BuildSdk {
+    param([string[]]$Candidates)
+    foreach ($d in $Candidates) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        try {
+            $sdks = @(& $d --list-sdks 2>&1)
+            $code = $LASTEXITCODE
+        } catch { return $false }
+        if ($code -ne 0 -or $sdks.Count -gt 0) { return Test-SdkLines $sdks $code }
+    }
+    return $false
+}
+
 function Get-ServiceStatus {
     try { return [string](Get-Service -Name $serviceName -ErrorAction Stop).Status }
     catch {
@@ -290,16 +341,14 @@ function Get-Readings {
     $r = [ordered]@{ Head = $null; HeadLine = $null; DoorSource = $null; Status = $null; HasSdk = $false }
     $head = Get-GitLines $Repo @('rev-parse', 'HEAD')
     if ($head) { $r.Head = $head[0] }
-    $r.HeadLine = (Get-GitLines $Repo @('log', '--oneline', '--decorate', '-1')) -join ' '
-    $door = Get-GitLines $Repo @('show', 'HEAD:MonkMode/ArmDoor.vb')
-    if ($null -ne $door) { $r.DoorSource = $door -join "`n" }
-    $r.Status = Get-GitLines $Repo @('status', '--porcelain', '--untracked-files=all')
-    # The same two places build-dist.ps1 looks, and like it the first that has any SDK is the one used.
-    foreach ($d in @((Get-Command dotnet -ErrorAction SilentlyContinue).Source, (Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'))) {
-        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
-        $sdks = @(& $d --list-sdks)
-        if (@($sdks -match '^\d+\.').Count -gt 0) { $r.HasSdk = Test-SdkLines $sdks; break }
+    $r.PieceA = Get-PieceAState $Repo $r.Head
+    if ($r.Head) {
+        $r.HeadLine = (Get-GitLines $Repo @('log', '--oneline', '--decorate', '-1', $r.Head)) -join ' '
+        $door = Get-GitLines $Repo @('show', "$($r.Head):MonkMode/ArmDoor.vb")
+        if ($null -ne $door) { $r.DoorSource = $door -join "`n" }
     }
+    $r.Status = Get-GitLines $Repo @('status', '--porcelain', '--untracked-files=all')
+    $r.HasSdk = Test-BuildSdk @((Get-Command dotnet -ErrorAction SilentlyContinue).Source, (Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'))
 
     try { $r.Running = @(Get-Process -ErrorAction Stop | Where-Object { $productExes -contains $_.Name } | ForEach-Object { $_.Name }) }
     catch { $r.Running = $null }
@@ -316,16 +365,22 @@ function Get-Readings {
 function Show-Readings {
     param($Readings)
     Write-Host "Repo HEAD:                         $($Readings.HeadLine)"
-    Write-Host "Door at HEAD knows whatsapp:       $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (Test-SourceDoor $Readings.DoorSource) { 'yes' } else { 'no' })"
-    Write-Host "Built door (dist) knows whatsapp:  $(Get-DllDoorAnswer (Join-Path $distDir 'monkmode.dll') 'not built yet')"
-    Write-Host "Installed door knows whatsapp:     $(Get-DllDoorAnswer (Join-Path $installDir 'monkmode.dll') 'no door is installed')"
+    Write-Host "HEAD contains WhatsApp Piece A:    $($Readings.PieceA)"
+    Write-Host "WhatsApp declarations at HEAD:     $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (Test-SourceDoor $Readings.DoorSource) { 'yes' } else { 'no' })"
+    Write-Host "Built door (dist) WhatsApp literals: $(Get-DllDoorAnswer (Join-Path $distDir 'monkmode.dll') 'not built yet')"
+    Write-Host "Installed door WhatsApp literals:  $(Get-DllDoorAnswer (Join-Path $installDir 'monkmode.dll') 'no door is installed')"
     Write-Host "Install folder:                    $($Readings.InstallFolder)"
     Write-Host "Service $($serviceName):                  $($Readings.ServiceStatus)"
     Write-Host "Hosts file marker:                 $(if ($Readings.HostsFile.State -cne 'Text') { $Readings.HostsFile.State } elseif ($Readings.HostsFile.Text.IndexOf($hostsMarker, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'PRESENT' } else { 'not there' })"
     foreach ($c in $Readings.Configs) {
         $what = $c.State
         if ($c.State -ceq 'Text') {
-            $what = "SlotCount=$(@(Get-IniValues $c.Text 'Slots' 'SlotCount') -join ' and '), schedule Spec $(if ((@(Get-IniValues $c.Text 'Schedule' 'Spec') -join '') -eq '') { 'empty' } else { 'SET' })"
+            $what = "SlotCount=$(@(Get-IniValues $c.Text 'Slots' 'SlotCount') -join ' and ')"
+            foreach ($key in 'Spec', 'ActiveUntil') {
+                $values = @(Get-IniValues $c.Text 'Schedule' $key)
+                $state = if (!$values.Count) { 'absent' } elseif ($values.Count -gt 1) { 'repeated' } elseif ($values[0].Length) { 'SET' } else { 'empty' }
+                $what += ", schedule $key $state"
+            }
         }
         Write-Host "Config $($c.Path): $what"
     }
@@ -428,7 +483,7 @@ $deploySteps = @{
     Read = { $r = Get-Readings $repo; Show-Readings $r; $r }
     Build = {
         & (Join-Path $repo 'tools\build-dist.ps1') -SelfContained
-        if (-not (Test-DllDoor (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built does not know whatsapp.' }
+        if (-not (Test-DllDoor (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built lacks the expected WhatsApp literals.' }
     }
     # A run in flight is waited out, never stopped (install.ps1, "The arm door, held quiet"). A door
     # program still going after that shows up in the readings as MonkMode running, and refuses.
