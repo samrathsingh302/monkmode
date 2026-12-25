@@ -927,7 +927,9 @@ Friend Module UrlWatch
             Dim cut As Integer = FirstIndexOfAny(shown, "?"c, "#"c)
             If cut >= 0 Then shown = shown.Substring(0, cut)
             Dim page As String = System.IO.Path.Combine(exeFolder, BlockPageFileName).Replace("\"c, "/"c)
-            Return String.Equals(Uri.UnescapeDataString(shown).Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase)
+            ' Shown encoded or already decoded: a folder name may itself hold a "%20", so both are tried.
+            Return String.Equals(shown.Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase) OrElse
+                   String.Equals(Uri.UnescapeDataString(shown).Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase)
         Catch ex As Exception
             Return False
         End Try

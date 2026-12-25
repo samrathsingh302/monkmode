@@ -144,6 +144,20 @@ public class UrlFixedPointTests : IDisposable
         Assert.True(Beat(ini, omnibox).Performed);
     }
 
+    [Fact]
+    public void AFolderNameHoldingAPercentEscape_StillDoesNotLoop()
+    {
+        var folder = Path.Combine(dir, "MM%20Test");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "blocked.html"), "<!DOCTYPE html>");
+        var ini = Config("web.whatsapp.com|" + folder[0]);     // the drive letter: a hit on the page's own path
+        Beat(ini, "https://web.whatsapp.com/", folder);
+        var bare = Assert.Single(sent).Substring("file:///".Length);
+        foreach (var shown in new[] { bare, Uri.UnescapeDataString(bare), Uri.UnescapeDataString(bare).Replace('/', '\\') })
+            Assert.False(Beat(ini, shown, folder).Performed, "acted on its own page, shown as: " + shown);
+        Assert.Single(sent);
+    }
+
     // ---------------------------------------------------------------
     // Everything that keeps today's answer
     // ---------------------------------------------------------------
