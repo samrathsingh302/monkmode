@@ -792,7 +792,7 @@ Public Class Form1
                                                 AddressOf UrlWatch.ReadForegroundUrlSafe,
                                                 AddressOf UrlWatch.PerformRedirect)
         If Not outcome.Performed Then Return
-        RecordRedirect(outcome.Target)
+        RecordRedirect(outcome.CreditTarget)
         ' Batch 15/12 fix B: the toast is handed to the UI thread (the balloon fallback
         ' touches the tray icon). A form with no handle yet throws here; swallowed.
         If outcome.Toast <> "" Then
@@ -804,10 +804,12 @@ Public Class Form1
     End Sub
 
     ' What one watch step did: Performed only when a redirect actually happened; Toast is
-    ' the line to show for a --sites hit whose host was not latched, else "".
+    ' the line to show for a --sites hit whose host was not latched, else "". CreditTarget is
+    ' what the stats name the slot by: a --urls hit's own target even when it got the block page.
     Friend Class WatchOutcome
         Public Performed As Boolean = False
         Public Target As String = ""
+        Public CreditTarget As String = ""
         Public Toast As String = ""
     End Class
 
@@ -818,8 +820,9 @@ Public Class Form1
     ' stamp the shared P60 cooldown, redirect, and pick the toast. The reader and the
     ' redirector are parameters (production: UrlWatch.ReadForegroundUrlSafe and
     ' UrlWatch.PerformRedirect) so the tests drive the real step with no global hook.
-    ' A --urls hit keeps its exact target; a --sites hit goes to the static page beside the
-    ' exe, and not at all when that page is missing. Never throws; failure = nothing done.
+    ' A --urls hit keeps its exact target, unless that target is itself a hit: then it goes to
+    ' the static page beside the exe when there is one. A --sites hit goes to that page, and
+    ' not at all when it is missing. Never throws; failure = nothing done.
     Friend Function WatchStep(ByVal ini As IniFile, ByVal procName As String, ByVal nowTick As Long,
                               ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo, ByVal exeFolder As String,
                               ByVal readUrl As UrlWatch.ForegroundUrlReader,
@@ -833,7 +836,12 @@ Public Class Form1
             Dim target As String = ""
             Dim line As String = ""
             If hit.Kind = UrlWatch.WatchHitKind.Url Then
+                If UrlWatch.IsBlockPageAddress(hit.Address, exeFolder) Then Return outcome
                 target = hit.Target
+                If hit.FixedPoint Then
+                    Dim page As String = UrlHitPage(ini, hit, nowUtc, zone, exeFolder)
+                    If page <> "" Then target = page
+                End If
             ElseIf hit.Kind = UrlWatch.WatchHitKind.Site Then
                 If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return outcome
                 line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowUtc, zone)
@@ -854,10 +862,42 @@ Public Class Form1
             If Not redirect(target) Then Return outcome
             outcome.Performed = True
             outcome.Target = target
+            outcome.CreditTarget = If(hit.Kind = UrlWatch.WatchHitKind.Url, hit.Target, target)
             If hit.Kind = UrlWatch.WatchHitKind.Site AndAlso siteToastLatch.TryTake(hit.Host, nowTick) Then outcome.Toast = line
         Catch ex As Exception
         End Try
         Return outcome
+    End Function
+
+    ' The block page for a --urls hit whose own target is a hit, or "" when there is no page to
+    ' show (the caller then keeps that target: never no action). Never throws.
+    Private Function UrlHitPage(ByVal ini As IniFile, ByVal hit As UrlWatch.WatchHit, ByVal nowUtc As DateTime,
+                                ByVal zone As TimeZoneInfo, ByVal exeFolder As String) As String
+        Try
+            If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return ""
+            Dim remaining As TimeSpan? = UrlWatch.UrlRemainingFor(hit.Target, RawUrlSlots(ini), HighWaterMark(ini))
+            Return UrlWatch.BlockPageTarget(exeFolder, hit.Host, Notifications.SiteUntilText(remaining, nowUtc, zone),
+                                            Notifications.SiteRemainingText(remaining))
+        Catch ex As Exception
+            Return ""
+        End Try
+    End Function
+
+    ' RawSiteSlots' twin for --urls: every slot that carries a URL pattern, its patterns in
+    ' Sites, with the same three stamps. READ-ONLY; the caller wraps.
+    Private Function RawUrlSlots(ByVal ini As IniFile) As List(Of UrlWatch.SiteSlot)
+        Dim rows As New List(Of UrlWatch.SiteSlot)
+        For pos As Integer = 1 To ConfigIntegrity.MaxSlots
+            Dim sec As String = "Slot" & pos.ToString(CultureInfo.InvariantCulture)
+            Dim row As New UrlWatch.SiteSlot
+            row.Sites.AddRange(If(ini.GetKeyValue(sec, "UrlPatterns"), "").Split("|"c))
+            If Not UrlWatch.HasAnyPattern(row.Sites) Then Continue For
+            row.UntilText = BindStamp(ini.GetKeyValue(sec, "Until"))
+            row.StartAtText = BindStamp(ini.GetKeyValue(sec, "StartAt"))
+            row.WindowUntilText = BindStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
+            rows.Add(row)
+        Next
+        Return rows
     End Function
 
     ' Batch 15/12 fix B: every slot that carries a site (its Sites, or its ScheduleSpec

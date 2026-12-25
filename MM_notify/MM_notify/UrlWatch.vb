@@ -316,21 +316,18 @@ Friend Module UrlWatch
     '
     '    Loop note (deliberate, and the reason the YT exception exists): if the
     '    pattern set carries the home token for the same host - "instagram.com/"
-    '    plus "instagram.com/reels" - then the target IS itself a hit, and the
-    '    watcher will re-fire once per cooldown. That is the block getting
-    '    STRONGER (the site becomes unusable), not weaker, and the 5s cooldown
-    '    bounds it; it is not silently repaired here, because "redirect somewhere
-    '    unblocked" has no defined answer and inventing one would be a way to
-    '    fail open. The shipped preset (P63) pairs the only home token it ships,
-    '    "youtube.com/", with the YT exception, so no shipped set loops.
+    '    plus "instagram.com/reels" - then the target IS itself a hit. It is not
+    '    repaired in this function: TickDecide marks it (WatchHit.FixedPoint) and
+    '    Form1.WatchStep sends the browser to the static block page instead, or,
+    '    with no page to show, still here, re-firing once per cooldown. The
+    '    shipped preset (P63) pairs the only home token it ships, "youtube.com/",
+    '    with the YT exception, so it keeps its target.
     '
-    '    The YT exception has its own sub-case, on the same accepted-residual
-    '    terms: a WHOLE-HOST "youtube.com" pattern (no trailing slash) blocks
-    '    every YT path, the subscriptions feed included, so the target is a fixed
-    '    point - the watcher re-fires once per cooldown and YouTube becomes
-    '    unusable. That is exactly what a user who blocked the whole of YouTube
-    '    asked for, so it is documented rather than repaired; a user who wants
-    '    the feed to survive writes the "youtube.com/" home token instead.
+    '    The YT exception has its own sub-case, on the same terms: a WHOLE-HOST
+    '    "youtube.com" pattern (no trailing slash) blocks every YT path, the
+    '    subscriptions feed included, so the target is a fixed point and the
+    '    browser gets the block page. A user who wants the feed to survive writes
+    '    the "youtube.com/" home token instead.
     '    F13 (19/08/2026 bug-hunt, P2): could this token really be the host of the
     '    page the browser is on? Pure, total.
     '
@@ -838,6 +835,18 @@ Friend Module UrlWatch
         End Try
     End Function
 
+    '    Until when is a --urls target blocked? The same fold, over slots whose Sites hold their
+    '    URL PATTERNS (Form1.RawUrlSlots): the latest end among those that match it, Nothing
+    '    when it is not known. Total.
+    Friend Function UrlRemainingFor(ByVal target As String, ByVal slots As IEnumerable(Of SiteSlot),
+                                    ByVal highWaterText As String) As TimeSpan?
+        Try
+            Return FoldSlots(slots, highWaterText, Function(l) UrlMatchesPatterns(target, l)).Remaining
+        Catch ex As Exception
+            Return Nothing
+        End Try
+    End Function
+
     '    Does any live slot carry a site at all? The site half's read gate. Total.
     Friend Function HasLiveSite(ByVal slots As IEnumerable(Of SiteSlot), ByVal highWaterText As String) As Boolean
         Try
@@ -908,6 +917,22 @@ Friend Module UrlWatch
         Return c >= "a"c AndAlso c <= "z"c AndAlso s(1) = ":"c AndAlso (s(2) = "/"c OrElse s(2) = "\"c)
     End Function
 
+    '    Is this omnibox text the block page itself, shown without its file:/// scheme? Its path
+    '    can hold a pattern ("c/", a folder name), and a hit on it would loop. Exact file only,
+    '    so no other address is ever let off. Pure; never throws.
+    Friend Function IsBlockPageAddress(ByVal raw As String, ByVal exeFolder As String) As Boolean
+        Try
+            If String.IsNullOrEmpty(exeFolder) OrElse Not LooksLikeLocalPath(raw) Then Return False
+            Dim shown As String = raw.Trim()
+            Dim cut As Integer = FirstIndexOfAny(shown, "?"c, "#"c)
+            If cut >= 0 Then shown = shown.Substring(0, cut)
+            Dim page As String = System.IO.Path.Combine(exeFolder, BlockPageFileName).Replace("\"c, "/"c)
+            Return String.Equals(Uri.UnescapeDataString(shown).Replace("\"c, "/"c), page, StringComparison.OrdinalIgnoreCase)
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
     Friend Enum WatchHitKind
         None
         Url
@@ -915,10 +940,14 @@ Friend Module UrlWatch
     End Enum
 
     '    What one beat decided: nothing, a --urls redirect to Target, or a blocked Host with
-    '    its Remaining span (Nothing = no knowable end).
+    '    its Remaining span (Nothing = no knowable end). A --urls hit also carries the Address
+    '    it was read from, its Host, and FixedPoint: Target would itself be a hit (never set for
+    '    a local file).
     Friend Class WatchHit
         Public Kind As WatchHitKind = WatchHitKind.None
         Public Target As String = ""
+        Public Address As String = ""
+        Public FixedPoint As Boolean = False
         Public Host As String = ""
         Public Remaining As TimeSpan? = Nothing
     End Class
@@ -950,6 +979,9 @@ Friend Module UrlWatch
                 If t.Length > 0 Then
                     hit.Kind = WatchHitKind.Url
                     hit.Target = t
+                    hit.Address = url
+                    hit.Host = HostOfNormalized(NormalizeUrlForMatch(url))
+                    hit.FixedPoint = Not LooksLikeLocalPath(url) AndAlso UrlMatchesPatterns(t, patterns)
                     Return hit
                 End If
             End If
