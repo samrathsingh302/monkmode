@@ -54,8 +54,8 @@ $configName  = 'monkmode_settings.ini'
 $hostsMarker = '#### MonkMode Entries ####'
 $productExes = @('monkmode', 'MonkMode_srv', 'mm_notify', 'mm_guard')
 
-# What a door that can arm WhatsApp must hold: the request word and the two fixed values it arms.
-$doorWords = @('whatsapp', 'WhatsApp.exe', 'web.whatsapp.com')
+# The request word a door must hold to arm WhatsApp. What it arms is the door's own tests' business.
+$doorWord = 'whatsapp'
 
 # ============================================================================
 # Pure decisions: values in, reasons out. An empty list is the only "go ahead".
@@ -123,13 +123,10 @@ function Get-LiveBlockReasons {
     elseif (@($Running).Count -gt 0) { "MonkMode is running ($(@($Running) -join ', ')): a block may be live, and its files are in use" }
 }
 
-# The words in $doorWords that ArmDoor.vb TEXT does not hold as whole string literals in code
-# (a mention in a comment does not count).
-function Get-MissingDoorWords {
+# Does ArmDoor.vb TEXT hold the word as a whole string literal in code (a comment does not count)?
+function Test-SourceDoorWord {
     param([string]$Source)
-    foreach ($w in $doorWords) {
-        if ($Source -cnotmatch ('(?m)^(?:[^''"\r\n]|"[^"\r\n]*")*"' + [regex]::Escape($w) + '"')) { $w }
-    }
+    return $Source -cmatch ('(?m)^(?:[^''"\r\n]|"[^"\r\n]*")*"' + $doorWord + '"')
 }
 
 # Is what a build would take from this repo the committed door that knows whatsapp?
@@ -138,10 +135,7 @@ function Get-SourceReasons {
     param($Head, $DoorSource, $Status)
     if (-not $Head) { "git could not read this repo's HEAD"; return }
     if ($null -eq $DoorSource) { "MonkMode/ArmDoor.vb could not be read at HEAD" }
-    else {
-        $missing = @(Get-MissingDoorWords $DoorSource)
-        if ($missing.Count -gt 0) { "the door at HEAD does not know whatsapp (MonkMode/ArmDoor.vb lacks $($missing -join ', ')): merge and pull that first" }
-    }
+    elseif (-not (Test-SourceDoorWord $DoorSource)) { "the door at HEAD does not know whatsapp (MonkMode/ArmDoor.vb): merge and pull that first" }
     if ($null -eq $Status) { "git could not say whether the repo is clean" }
     elseif (@($Status).Count -gt 0) { "the repo has uncommitted changes, so a build would not be HEAD: $((@($Status) | ForEach-Object { $_.Trim() }) -join '; ')" }
 }
@@ -198,16 +192,12 @@ function Read-Configs {
     }
 }
 
-# Does a built monkmode.dll hold every door word? .NET keeps each string literal as its length, then
+# Does a built monkmode.dll hold the word? .NET keeps each string literal as its length, then
 # UTF-16, then one flag byte, so the length byte makes this the whole literal: whatsapp.exe is not whatsapp.
-function Test-DllDoorWords {
+function Test-DllDoorWord {
     param([string]$Path)
-    $hex = [BitConverter]::ToString([IO.File]::ReadAllBytes($Path))
-    foreach ($w in $doorWords) {
-        $literal = [byte[]](@($w.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($w) + 0)
-        if (-not $hex.Contains([BitConverter]::ToString($literal))) { return $false }
-    }
-    return $true
+    $literal = [byte[]](@($doorWord.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($doorWord) + 0)
+    return [BitConverter]::ToString([IO.File]::ReadAllBytes($Path)).Contains([BitConverter]::ToString($literal))
 }
 
 # git's output lines, or $null when it failed. --no-optional-locks: status must not even refresh the index.
@@ -258,10 +248,10 @@ function Show-Readings {
     $installedDll = Join-Path $installDir 'monkmode.dll'
     $installed = 'no door is installed'
     if (Test-Path -LiteralPath $installedDll) {
-        $installed = try { if (Test-DllDoorWords $installedDll) { 'yes' } else { 'no' } } catch { "could not be read ($($_.Exception.Message))" }
+        $installed = try { if (Test-DllDoorWord $installedDll) { 'yes' } else { 'no' } } catch { "could not be read ($($_.Exception.Message))" }
     }
     Write-Host "Repo HEAD:                      $($Readings.HeadLine)"
-    Write-Host "Door at HEAD knows whatsapp:    $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (@(Get-MissingDoorWords $Readings.DoorSource).Count) { 'no' } else { 'yes' })"
+    Write-Host "Door at HEAD knows whatsapp:    $(if ($null -eq $Readings.DoorSource) { 'could not be read' } elseif (Test-SourceDoorWord $Readings.DoorSource) { 'yes' } else { 'no' })"
     Write-Host "Installed door knows whatsapp:  $installed"
     Write-Host "Service $($serviceName):               $($Readings.ServiceStatus)"
     Write-Host "Hosts file marker:              $(if ($Readings.HostsFile.State -cne 'Text') { $Readings.HostsFile.State } elseif ($Readings.HostsFile.Text.IndexOf($hostsMarker, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'PRESENT' } else { 'not there' })"
@@ -352,7 +342,7 @@ $deploySteps = @{
     Read = { $r = Get-Readings $repo; Show-Readings $r; $r }
     Build = {
         & (Join-Path $repo 'tools\build-dist.ps1') -SelfContained
-        if (-not (Test-DllDoorWords (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built does not know whatsapp.' }
+        if (-not (Test-DllDoorWord (Join-Path $distDir 'monkmode.dll'))) { throw 'the door just built does not know whatsapp.' }
     }
     # A run in flight is waited out, never stopped (install.ps1, "The arm door, held quiet"). A door
     # program still going after that shows up in the readings as MonkMode running, and refuses.

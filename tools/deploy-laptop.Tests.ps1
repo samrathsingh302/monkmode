@@ -10,8 +10,7 @@ BeforeAll {
     New-Item -ItemType Directory -Path $script:Tmp | Out-Null
 
     $script:IdleIni = "[Time]`r`nUntil=abc`r`n[Schedule]`r`nSpec=`r`nActiveUntil=x`r`n[Slots]`r`nSlotCount=0`r`nNextSlotId=4`r`n"
-    $script:DoorVb = 'Private ReadOnly SiteNames As String() = {"youtube", "whatsapp"}' + "`n" +
-                     '    Private Const A As String = "WhatsApp.exe" ''the app' + "`n" + '    Private Const U As String = "web.whatsapp.com"'
+    $script:DoorVb = "    ' a comment`n" + '    Private Const WhatsAppName As String = "whatsapp"' + "`n"
 
     function New-File([string]$Text, [string]$State = 'Text') { [pscustomobject]@{ State = $State; Text = $Text; Error = '' } }
     function New-Config([string]$Text, [string]$State = 'Text', [bool]$ServiceHome = $true, [bool]$HasBackup = $false) {
@@ -93,14 +92,10 @@ Describe 'the live-block decision' {
 
 Describe 'the source decision' {
     It 'passes a clean repo whose door knows whatsapp' { @(Get-SourceReasons 'aaaa' $script:DoorVb @()).Count | Should -Be 0 }
-    It 'refuses a door that names whatsapp only in a comment, or only as whatsapp.exe' -ForEach @(
-        '    '' "whatsapp" "WhatsApp.exe" "web.whatsapp.com"'
-        'x = "a" '' "whatsapp"'
-        '{"whatsapp.exe", "WhatsApp"}') {
+    It 'passes a door that lists the name inside its table' { @(Get-SourceReasons 'aaaa' 'N = {"youtube", "whatsapp"} '' last' @()).Count | Should -Be 0 }
+    It 'refuses a door that names whatsapp only in a comment, or only as another word: <_>' -ForEach @(
+        '    '' "whatsapp"', 'x = "a" '' "whatsapp"', '{"whatsapp.exe", "WhatsApp"}', '{"web.whatsapp.com"}', '') {
         @(Get-SourceReasons 'aaaa' $_ @()) -join ';' | Should -Match 'does not know whatsapp'
-    }
-    It 'refuses a door that lacks one of the fixed values' {
-        @(Get-SourceReasons 'aaaa' ($script:DoorVb -replace 'web\.whatsapp\.com', 'whatsapp.com') @()) -join ';' | Should -Match 'lacks web\.whatsapp\.com'
     }
     It 'refuses the door of today''s base in this repo (4740f50)' {
         $old = Get-GitLines (Split-Path $PSScriptRoot -Parent) @('show', '4740f50:MonkMode/ArmDoor.vb')
@@ -154,13 +149,13 @@ Describe 'readings from files' {
         @{ Image = ''; Folder = $null }) {
         Get-ImageFolder $Image | Should -Be $Folder
     }
-    It 'finds the door words in a dll only as whole literals' {
+    It 'finds the word in a dll only as a whole literal' {
         $lit = { param($w) [byte[]](@($w.Length * 2 + 1) + [Text.Encoding]::Unicode.GetBytes($w) + 0) }
         $good = Join-Path $script:Tmp 'good.dll'; $bad = Join-Path $script:Tmp 'bad.dll'
-        [IO.File]::WriteAllBytes($good, [byte[]](@(7, 7, 7) + (& $lit 'whatsapp') + (& $lit 'WhatsApp.exe') + (& $lit 'web.whatsapp.com')))
-        [IO.File]::WriteAllBytes($bad, [byte[]](@(7) + (& $lit 'whatsapp.exe') + (& $lit 'WhatsApp.exe') + (& $lit 'web.whatsapp.com')))
-        Test-DllDoorWords $good | Should -BeTrue
-        Test-DllDoorWords $bad | Should -BeFalse
+        [IO.File]::WriteAllBytes($good, [byte[]](@(7, 7, 7) + (& $lit 'web.whatsapp.com') + (& $lit 'whatsapp')))
+        [IO.File]::WriteAllBytes($bad, [byte[]](@(7) + (& $lit 'whatsapp.exe') + (& $lit 'WhatsApp') + (& $lit 'web.whatsapp.com')))
+        Test-DllDoorWord $good | Should -BeTrue
+        Test-DllDoorWord $bad | Should -BeFalse
     }
     It 'reads HEAD and a clean or dirty tree from git, and $null outside a repo' {
         $repo = Join-Path $script:Tmp 'repo'; $plain = Join-Path $script:Tmp 'plain'
