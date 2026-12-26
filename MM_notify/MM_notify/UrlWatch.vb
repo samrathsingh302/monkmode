@@ -60,9 +60,9 @@ Imports System.Windows.Automation
 Friend Module UrlWatch
 
     '    P60: the minimum gap between two redirect actions, in milliseconds.
-    '    5s, against the notifier's 2s watch beat, so a single hit produces ONE
-    '    SetValue+Enter and not a stream of them while the page is loading and
-    '    the omnibox still reads the old URL. Notifier-only: no service/guardian
+    '    5s, against the notifier's 2s watch beat. A single attempt can correct
+    '    stray typing, but posts Enter at most once even if the omnibox still
+    '    reads the old URL while loading. Notifier-only: no service/guardian
     '    copy of this constant exists, so no parity test is owed.
     Friend Const RedirectCooldownMs As Integer = 5000
 
@@ -966,7 +966,8 @@ Friend Module UrlWatch
     '    Recognize the installed block page without file:/// so a hit on its path cannot loop.
     '    Split before decoding so %2F cannot create a separator. Strip a query or fragment
     '    only from the last part because folder names can contain #. Pure and never throws.
-    Friend Function IsBlockPageAddress(ByVal raw As String, ByVal exeFolder As String) As Boolean
+    Friend Function IsBlockPageAddress(ByVal raw As String, ByVal exeFolder As String,
+                                       Optional ByVal submittedTarget As String = Nothing) As Boolean
         Try
             If Not LooksLikeLocalPath(raw) OrElse String.IsNullOrEmpty(exeFolder) Then Return False
             Dim shown As String = raw.Trim().Replace("\"c, "/"c)
@@ -977,7 +978,16 @@ Friend Module UrlWatch
 
             Dim last As Integer = parts.Length - 1
             Dim cut As Integer = FirstIndexOfAny(parts(last), "?"c, "#"c)
-            If cut >= 0 Then parts(last) = parts(last).Substring(0, cut)
+            If cut >= 0 Then
+                ' For loop prevention the path alone suffices. For confirmation,
+                ' a visible fragment belonging to a different tab must not count.
+                If submittedTarget IsNot Nothing Then
+                    Dim fragment = submittedTarget.IndexOf("#"c)
+                    If fragment < 0 OrElse Not String.Equals(Uri.UnescapeDataString(parts(last).Substring(cut)),
+                        Uri.UnescapeDataString(submittedTarget.Substring(fragment)), StringComparison.OrdinalIgnoreCase) Then Return False
+                End If
+                parts(last) = parts(last).Substring(0, cut)
+            End If
 
             For i As Integer = 0 To last
                 ' Try the displayed text first in case the name literally contains an escape like %20.
@@ -1190,9 +1200,13 @@ Friend Module UrlWatch
     End Function
 
     ' F14/F34: recheck the foreground and its process after any slow UIA work.
-    Friend Function CanAct(ByVal bar As AddressBar, ByVal ownsPass As Func(Of Boolean)) As Boolean
+    Friend Function IsForegroundBrowser(ByVal bar As AddressBar) As Boolean
         Dim process As String = bar.ProcessName(bar.Window)
-        Return MayRedirectToWindow(bar.Window, bar.Foreground(), process) AndAlso ownsPass()
+        Return MayRedirectToWindow(bar.Window, bar.Foreground(), process)
+    End Function
+
+    Friend Function CanAct(ByVal bar As AddressBar, ByVal ownsPass As Func(Of Boolean)) As Boolean
+        Return IsForegroundBrowser(bar) AndAlso ownsPass()
     End Function
 
     ' SetValue only edits. Post directly to the window that passed the gate. The
@@ -1221,12 +1235,10 @@ Friend Module UrlWatch
     ' Enter could activate a button on the page if the address bar did not get focus.
     Friend Function PerformRedirectSteps(ByVal takeFocus As RedirectStep,
                                          ByVal typeTarget As RedirectStep,
-                                         ByVal pressEnter As RedirectStep,
-                                         Optional ByVal canType As Func(Of Boolean) = Nothing) As Boolean
+                                         ByVal pressEnter As RedirectStep) As Boolean
         If takeFocus Is Nothing OrElse typeTarget Is Nothing OrElse pressEnter Is Nothing Then Return False
         Try
             takeFocus()
-            If canType IsNot Nothing AndAlso Not canType() Then Return False
             typeTarget()
             pressEnter()
             Return True

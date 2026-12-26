@@ -734,7 +734,7 @@ Public Class Form1
         Dim myStart As Long = Math.Max(1L, Environment.TickCount64)
         If Not watcher.TryStart(myStart) Then Return
         Try
-            System.Threading.ThreadPool.QueueUserWorkItem(
+            Dim queued = System.Threading.ThreadPool.QueueUserWorkItem(
                 Sub()
                     Try
                         RunUrlWatchPass(myStart)
@@ -743,6 +743,7 @@ Public Class Form1
                         watcher.Release(myStart)
                     End Try
                 End Sub)
+            If Not queued Then watcher.Release(myStart)
         Catch ex As Exception
             ' The queue itself refused. Re-open the latch and wait for the next beat.
             watcher.Release(myStart)
@@ -823,8 +824,10 @@ Public Class Form1
             Public Site As String = ""
             Public Line As String = ""
 
-            Public Function IsTarget(ByVal text As String) As Boolean
-                Return String.Equals(text, Target, StringComparison.Ordinal)
+            ' A key or inline completion can extend our unsent edit. Only the
+            ' exact target may be submitted, even when we recognise the prefix.
+            Public Function OwnsText(ByVal text As String) As Boolean
+                Return text IsNot Nothing AndAlso text.StartsWith(Target, StringComparison.Ordinal)
             End Function
         End Class
 
@@ -908,6 +911,8 @@ Public Class Form1
                 If Not watched AndAlso edits.Length = 0 Then Return outcome
                 Dim rulesNow = ReadRules(myStart, readConfig)
                 If rulesNow Is Nothing OrElse Not watched Then Return outcome
+                ' Expiry matters during cooldown. Another tab's text does not.
+                If Not UrlWatch.ShouldActOnHit(last, nowTick, UrlWatch.RedirectCooldownMs) Then Return outcome
 
                 Dim bar As UrlWatch.AddressBar = Nothing
                 Dim plan As Redirect = Nothing
@@ -928,18 +933,17 @@ Public Class Form1
                 End If
 
                 If plan IsNot Nothing Then
-                    ' An edit seen during cooldown also cancels. Blur alone says nothing.
-                    address = ReadEdit(myStart, plan, bar, current)
+                    address = ReadEdit(bar, current)
                     If address Is Nothing Then Return outcome
-                    If plan.IsTarget(address) Then
-                        If Not UrlWatch.ShouldActOnHit(last, nowTick, UrlWatch.RedirectCooldownMs) Then Return outcome
+                    If plan.OwnsText(address) Then
                         ' Either side can change during a slow read of the other.
                         rulesNow = ReadRules(myStart, readConfig, plan)
                         If rulesNow Is Nothing Then Return outcome
-                        address = ReadEdit(myStart, plan, bar, current)
+                        address = ReadEdit(bar, current)
                         If address Is Nothing Then Return outcome
                     End If
-                    If Not plan.IsTarget(address) Then plan = Nothing
+                    ' A window can show a different tab for any number of beats.
+                    If Not plan.OwnsText(address) Then plan = Nothing
                 End If
 
                 Dim retry As Boolean = plan IsNot Nothing
@@ -956,7 +960,7 @@ Public Class Form1
                     If hit.Kind = UrlWatch.WatchHitKind.None Then Return outcome
                     ' With no block page the fallback can be a hit in the raw URL
                     ' union. Don't turn the edit just retired into a fresh hit.
-                    If Array.Exists(edits, Function(p) p.Window = bar.Window AndAlso p.IsTarget(address)) Then Return outcome
+                    If Array.Exists(edits, Function(p) p.Window = bar.Window AndAlso p.OwnsText(address)) Then Return outcome
                     plan = PlanForHit(rulesNow, hit, nowUtc, zone, exeFolder)
                     If plan Is Nothing Then Return outcome
                     plan.Window = bar.Window
@@ -971,12 +975,10 @@ Public Class Form1
                     If Not perform(plan.Target) Then Return outcome
                 Else
                     If Not UrlWatch.CanAct(bar, current) Then Return outcome
-                    Dim seen As Boolean
+                    Dim exact, seen As Boolean
                     UrlWatch.PerformRedirectSteps(bar.TakeFocus,
-                        Sub() WriteTarget(myStart, plan, bar, retry, address),
-                        Sub() seen = Submit(myStart, plan, bar, readConfig, rulesNow, current),
-                        Function() (Not retry OrElse plan.IsTarget(ReadEdit(myStart, plan, bar, current))) AndAlso
-                                   bar.HasFocus() AndAlso UrlWatch.CanAct(bar, current))
+                        Sub() exact = TypeAndVerify(myStart, plan, bar, readConfig, rulesNow, retry, address),
+                        Sub() seen = exact AndAlso Submit(myStart, plan, bar, current, exeFolder))
                     If Not seen Then Return outcome
                 End If
 
@@ -1000,13 +1002,9 @@ Public Class Form1
             End SyncLock
         End Sub
 
-        ' Only a trustworthy read of this foreground bar can disown a previous
-        ' edit. Never use this to cancel a write during its own submission checks.
-        Private Function ReadEdit(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
-                                  ByVal current As Func(Of Boolean)) As String
+        Private Shared Function ReadEdit(ByVal bar As UrlWatch.AddressBar, ByVal current As Func(Of Boolean)) As String
             Dim value = bar.ReadValue()
             If String.IsNullOrEmpty(value) OrElse Not UrlWatch.CanAct(bar, current) Then Return Nothing
-            If Not plan.IsTarget(value) Then Forget(myStart, plan)
             Return value
         End Function
 
@@ -1036,23 +1034,60 @@ Public Class Form1
             Return snapshot
         End Function
 
+        ' Take focus once per attempt. Correct an appended key immediately while
+        ' focus holds. A click back into the page leaves the edit for a later beat.
+        Private Function TypeAndVerify(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                       ByVal readConfig As Func(Of IniFile), ByVal rulesNow As Rules,
+                                       ByVal retry As Boolean, ByVal original As String) As Boolean
+            Const maxWrites As Integer = 3
+            For attempt As Integer = 1 To maxWrites
+                Dim live = ReadRules(myStart, readConfig, plan, If(retry, Nothing, rulesNow))
+                If live Is Nothing Then Return False
+                Dim before = bar.ReadValue()
+                If retry Then
+                    If Not plan.OwnsText(before) Then Return False
+                ElseIf UrlWatch.NormalizeUrlForMatch(before) <> UrlWatch.NormalizeUrlForMatch(original) Then
+                    ' Focus can reveal the scheme, but a different tab is not our hit.
+                    Return False
+                End If
+                If Not bar.HasFocus() OrElse Not UrlWatch.IsForegroundBrowser(bar) Then Return False
+                If Not WriteTarget(myStart, plan, bar, retry, before) Then Return False
+
+                If ReadRules(myStart, readConfig, plan, live) Is Nothing Then Return False
+                ' A key can land during the focus check, and a click can take
+                ' focus back into the page while we read the resulting value.
+                If Not bar.HasFocus() Then Return False
+                Dim value = bar.ReadValue()
+                If Not bar.HasFocus() OrElse Not UrlWatch.IsForegroundBrowser(bar) Then Return False
+                If String.Equals(value, plan.Target, StringComparison.Ordinal) Then Return True
+                If Not plan.OwnsText(value) Then Return False
+                retry = True
+            Next
+            Return False
+        End Function
+
         ' SetValue can change the bar and then stall inside the provider. Publish the
         ' edit at the call so a takeover can recognize it. A refused first write
         ' leaves no retry unless the provider actually put our text in the bar.
-        Private Sub WriteTarget(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
-                                ByVal retry As Boolean, ByVal before As String)
+        Private Function WriteTarget(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                     ByVal retry As Boolean, ByVal before As String) As Boolean
             SyncLock gate
-                If startedAt <> myStart OrElse (retry AndAlso Not pending.Contains(plan)) Then Return
+                If startedAt <> myStart OrElse (retry AndAlso Not pending.Contains(plan)) Then Return False
                 plan.Writer = myStart
-                If Not retry Then pending.Add(plan)
+                If Not retry Then
+                    pending.RemoveAll(Function(p) p.Window = plan.Window)
+                    pending.Add(plan)
+                End If
             End SyncLock
             Try
                 bar.SetValue(plan.Target)
+                Return True
             Catch ex As Exception
                 If Not retry Then
                     Dim wrote As Boolean
                     Try
-                        wrote = Not plan.IsTarget(before) AndAlso plan.IsTarget(bar.ReadValue())
+                        Dim after = bar.ReadValue()
+                        wrote = plan.OwnsText(after) AndAlso Not String.Equals(before, after, StringComparison.Ordinal)
                     Finally
                         ' A stalled first call may fail after takeover. Undo only
                         ' its own reservation, never a subsequent write.
@@ -1063,20 +1098,26 @@ Public Class Form1
                 End If
                 Throw
             End Try
-        End Sub
+        End Function
 
         Private Function Submit(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
-                                ByVal readConfig As Func(Of IniFile), ByVal before As Rules,
-                                ByVal current As Func(Of Boolean)) As Boolean
-            If ReadRules(myStart, readConfig, plan, before) Is Nothing Then Return False
-            If Not plan.IsTarget(bar.ReadValue()) OrElse Not bar.HasFocus() OrElse Not UrlWatch.CanAct(bar, current) Then Return False
-
-            ' Only the non-blocking, window-directed posts share the takeover lock.
+                                ByVal current As Func(Of Boolean), ByVal exeFolder As String) As Boolean
+            ' The last foreground read can itself stall. Check ownership and
+            ' post under one lock, keeping all UIA calls outside it.
             SyncLock gate
                 If startedAt <> myStart OrElse plan.Writer <> myStart Then Return False
                 If Not UrlWatch.PressEnter(bar.Window, bar.Post) Then Return False
             End SyncLock
-            Return UrlWatch.SawSubmission(bar, current)
+            If Not UrlWatch.SawSubmission(bar, current) Then Return False
+            ' A tab switch or a click in the page can also blur the bar during
+            ' the wait. A file redirect should now show our local block page.
+            Const filePrefix As String = "file:///"
+            If Not plan.Target.StartsWith(filePrefix, StringComparison.Ordinal) Then Return True
+            Dim shown = ReadEdit(bar, current)
+            If shown Is Nothing Then Return False
+            If plan.OwnsText(shown) Then Return shown.Length = plan.Target.Length
+            If shown.StartsWith(filePrefix, StringComparison.OrdinalIgnoreCase) Then shown = shown.Substring(filePrefix.Length)
+            Return UrlWatch.IsBlockPageAddress(shown, exeFolder, plan.Target)
         End Function
 
         ' Save the exact edit and its attribution, never the UIA element or original address.
