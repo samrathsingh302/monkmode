@@ -173,6 +173,30 @@ Public Class Service1
 
         ctMutex = New Threading.Mutex(False, "KeepmealivepleaseMONKMODE")
         adder.Path = sWinDir & "\system32\drivers\etc"
+        RunStartSteps(AddressOf CheckBlockAtStart, AddressOf ApplyStartProtections,
+                      Sub(work) Threading.Tasks.Task.Run(work), guardianPeer)
+    End Sub
+
+    Friend Delegate Sub CheckStartBlock(ByRef endedAtStart As Boolean)
+
+    Friend Shared Sub RunStartSteps(check As CheckStartBlock, protect As Action,
+                                    queue As Action(Of Action), peer As GuardianLauncher)
+        Dim endedAtStart As Boolean = False
+        Try
+            check(endedAtStart)
+        Catch ex As Exception
+            ' Even a failed config recovery must leave enforcement running.
+        End Try
+        protect()
+        If endedAtStart Then Return
+        Try
+            queue(AddressOf peer.TryStartAtBoot)
+        Catch ex As Exception
+            ' The normal tick retries if the work could not be queued.
+        End Try
+    End Sub
+
+    Private Sub CheckBlockAtStart(ByRef endedAtStart As Boolean)
         Try
             Dim iniFile As IniFile = New IniFile
             iniFile.Load(Application.StartupPath + "\monkmode_settings.ini")
@@ -299,7 +323,10 @@ Public Class Service1
                 ' matching OnStart's deliberately stricter expiry.
                 Dim slotsHoldAtStart As Boolean = AnyBlockHeld(slotsAtStart, storedHwAsOf, 0, macValidAtStart, storedHw)
 
-                If Not slotsHoldAtStart AndAlso EffectiveExit(untilText:=encryptionW.DecryptData(iniFile.GetKeyValue("Time", "Until")), unlockedAtText:=unlockedAtStart, scheduleActiveUntilText:=scheduleActiveAtStart, highWaterText:=storedHw, graceSeconds:=0, macValid:=macValidAtStart, scheduleArmed:=scheduleArmedAtStart) Then
+                endedAtStart = BlockEndedAtStart(slotsHoldAtStart,
+                    Function() encryptionW.DecryptData(iniFile.GetKeyValue("Time", "Until")),
+                    unlockedAtStart, scheduleActiveAtStart, storedHw, macValidAtStart, scheduleArmedAtStart)
+                If endedAtStart Then
                     ' The ONLY OnStart path that may tear the machine down, and it is now the
                     ' boot twin of ClassifyTick: NO slot may be holding (which folds in every
                     ' slot's own MAC-covered end, cooling-off, code and window) AND the v9
@@ -333,7 +360,18 @@ Public Class Service1
             ' default 7-day block (readers fail CLOSED until re-armed).
             RecoverPrimaryConfig()
         End Try
+    End Sub
 
+    ' The same decision governs teardown and the startup request, even if teardown
+    ' returns. As before, a held slot skips the residual decrypt altogether.
+    Friend Shared Function BlockEndedAtStart(slotsHeld As Boolean, readUntil As Func(Of String),
+                                             unlockedAt As String, scheduleActiveUntil As String,
+                                             storedHw As String, macValid As Boolean, scheduleArmed As Boolean) As Boolean
+        Return Not slotsHeld AndAlso EffectiveExit(readUntil(), unlockedAt, scheduleActiveUntil, storedHw,
+                                                   graceSeconds:=0, macValid:=macValid, scheduleArmed:=scheduleArmed)
+    End Function
+
+    Private Sub ApplyStartProtections()
         If Not My.Computer.FileSystem.FileExists(hostDirS) Then
             System.IO.File.AppendAllText(hostDirS, "")
         End If
@@ -2217,29 +2255,8 @@ Public Class Service1
         Catch ex As Exception
         End Try
 
-        ' B1 watchdog, layer 2: keep the SYSTEM guardian peer (mm_guard.exe,
-        ' next to this exe) alive while the block is active. The decision is
-        ' the pure, tested ShouldRestartPeer gate - fail CLOSED via
-        ' Not BlockHasExpired (unparseable Until = still active = keep the
-        ' guardian up), no duplicate spawn while one is running, nothing
-        ' started if the exe is missing. The guardian reciprocally restarts
-        ' this service via the SCM if it is force-killed. Try/Catch so a spawn
-        ' failure can never crash the enforcement tick.
-        Try
-            Dim guardianExe As String = Application.StartupPath + "\mm_guard.exe"
-            ' B4: blockActive uses newHwAsOf (trusted high-water mark), not
-            ' DateTime.Now, so a clock-forward can't read as "expired" and let
-            ' the guardian be dropped early. C5b (b3-i): via BlockHeld an open scheduled
-            ' window (ScheduleActive) also keeps the guardian peer up (SD1), so a
-            ' schedule-only block is watched too; a no-schedule block (ActiveUntil="")
-            ' is byte-identical (BlockHeld reduces to Not EffectiveBlockHasExpired).
-            If ShouldRestartPeer(System.Diagnostics.Process.GetProcessesByName("mm_guard").Length,
-                                 enforcementHeld,
-                                 My.Computer.FileSystem.FileExists(guardianExe)) Then
-                System.Diagnostics.Process.Start(guardianExe)
-            End If
-        Catch ex As Exception
-        End Try
+        ' B1 watchdog, layer 2: same spawn gate as OnStart, with this tick's hold.
+        guardianPeer.OnTick(enforcementHeld)
 
         ' B3 SafeBoot self-heal: re-assert the Safe Mode registration every tick
         ' while the block is HELD (an admin can delete the keys between ticks).
@@ -4525,8 +4542,86 @@ Public Class Service1
         Return AppendUserTail(userContent & vbCrLf & block, below)
     End Function
 
-    ' B1 watchdog gate (mutual-restart pair, layer 2). Decides whether the timer
-    ' should (re)launch the guardian peer this tick. Fail-SAFE in the same spirit
+    ' B1 layer 2. The startup request does all its I/O off the SCM thread.
+    Private ReadOnly guardianPeer As New GuardianLauncher(
+        AddressOf WaitForArmCleanup,
+        Function() System.Diagnostics.Process.GetProcessesByName("mm_guard").Length,
+        Function(exe) My.Computer.FileSystem.FileExists(exe),
+        Sub(exe) System.Diagnostics.Process.Start(exe))
+
+    ' A fresh arm kills leftover notifiers AFTER waiting for Running, even in
+    ' session 0. Wait only for our CLI, on the worker, with one shared budget.
+    Private Shared Sub WaitForArmCleanup(budgetMs As Integer)
+        Dim cliExe As String = Path.Combine(Application.StartupPath, "monkmode.exe")
+        Dim deadline As Long = Environment.TickCount64 + budgetMs
+        For Each cli As System.Diagnostics.Process In System.Diagnostics.Process.GetProcessesByName("monkmode")
+            Using cli
+                Try
+                    If String.Equals(cli.MainModule.FileName, cliExe, StringComparison.OrdinalIgnoreCase) Then
+                        Dim remaining As Long = deadline - Environment.TickCount64
+                        If remaining <= 0 Then Return
+                        cli.WaitForExit(CInt(remaining))
+                    End If
+                Catch ex As Exception
+                    ' Already gone, or unreadable. Keep going.
+                End Try
+            End Using
+        Next
+    End Sub
+
+    Friend NotInheritable Class GuardianLauncher
+        Private ReadOnly waitForArm As Action(Of Integer)
+        Private ReadOnly instanceCount As Func(Of Integer)
+        Private ReadOnly exeExists As Func(Of String, Boolean)
+        Private ReadOnly spawn As Action(Of String)
+        ' Allow for SCM polling and the CLI's two 250 ms leftover retries.
+        Private Const ArmCleanupBudgetMs As Integer = 2000
+        Private Const Pending As Integer = 0
+        Private Const Launching As Integer = 1
+        Private Const Ticking As Integer = 2
+        Private phase As Integer = Pending
+
+        Friend Sub New(waitForArm As Action(Of Integer), instanceCount As Func(Of Integer),
+                       exeExists As Func(Of String, Boolean), spawn As Action(Of String))
+            Me.waitForArm = waitForArm
+            Me.instanceCount = instanceCount
+            Me.exeExists = exeExists
+            Me.spawn = spawn
+        End Sub
+
+        Friend Sub TryStartAtBoot()
+            If Volatile.Read(phase) <> Pending Then Return
+            Try
+                waitForArm(ArmCleanupBudgetMs)
+            Catch ex As Exception
+            End Try
+            TryStart(True, atStart:=True)
+        End Sub
+
+        ' A tick supersedes pending work. Never wait on a launch already in flight.
+        Friend Sub OnTick(blockActive As Boolean)
+            If Interlocked.CompareExchange(phase, Ticking, Pending) = Launching Then Return
+            TryStart(blockActive, atStart:=False)
+        End Sub
+
+        Private Sub TryStart(blockActive As Boolean, atStart As Boolean)
+            Try
+                Dim guardianExe As String = Application.StartupPath + "\mm_guard.exe"
+                If Not ShouldRestartPeer(instanceCount(), blockActive, exeExists(guardianExe)) Then Return
+                ' Claim only after both probes. A slow startup read can lose to a newer tick.
+                If atStart AndAlso Interlocked.CompareExchange(phase, Launching, Pending) <> Pending Then Return
+                Try
+                    spawn(guardianExe)
+                Finally
+                    If atStart Then Volatile.Write(phase, Ticking)
+                End Try
+            Catch ex As Exception
+                ' Best effort - retry next tick.
+            End Try
+        End Sub
+    End Class
+
+    ' B1 watchdog gate for startup and the tick. Fail-SAFE in the same spirit
     ' as the B2 repair gate:
     '   - only while the block is still active (blockActive is the caller's
     '     Not BlockHasExpired(...), so an unparseable Until fails CLOSED -> active

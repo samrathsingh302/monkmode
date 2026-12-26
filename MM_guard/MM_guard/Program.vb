@@ -20,8 +20,8 @@
 '
 '    mm_guard.exe is the SYSTEM-session guardian half of the mutual
 '    service <-> guardian restart pair (vault\dev\monk-mode\specs\ARCHITECTURE.md B1, decision (A) locked
-'    13/06/2026). The service's timer spawns it (gate: Service1.ShouldRestartPeer)
-'    and re-spawns it if it is killed; reciprocally, every tick this loop:
+'    13/06/2026). The service requests it at startup and on each tick
+'    (Service1.ShouldRestartPeer). After a notifier-only pass, every tick:
 '
 '      1. reads monkmode_settings.ini next to the exes and EXITS once EVERY
 '         block has genuinely ended - the v9 residual ([Time] Until and friends)
@@ -128,74 +128,9 @@ Module Program
         AddHandler AppDomain.CurrentDomain.UnhandledException, AddressOf OnUnhandledException
 
         Try
-            Do
-                ' Sleep first: the service that just spawned us has already
-                ' verified the world this tick - act on the NEXT tick.
-                Thread.Sleep(TickIntervalMs)
-
-                ' Read the v9 residual ([Time] Until/HighWater, the C3b [Partner] UnlockedAt,
-                ' [Schedule] ActiveUntil), the S4 slot signals ([Guard] HoldUntil/ArmedCount +
-                ' the raw [SlotN] floor) and the B7 MAC validity in one ini load.
-                Dim until As String = ""
-                Dim highWater As String = ""
-                Dim unlockedAt As String = ""
-                Dim scheduleActiveUntil As String = ""
-                Dim guardHoldUntil As String = ""
-                Dim guardArmedCount As String = ""
-                Dim rawFloorHeld As Boolean = False
-                Dim macValid As Boolean = False
-                ReadBlockState(until, highWater, unlockedAt, scheduleActiveUntil,
-                               guardHoldUntil, guardArmedCount, rawFloorHeld, macValid)
-
-                ' Fail CLOSED on every axis: an unparseable Until OR an invalid/
-                ' absent B7 MAC (a tampered config) reads as NOT ended, so the
-                ' guardian keeps guarding. Only a valid MAC AND (a parsed, past
-                ' end time OR a partner-code unlock) stands it down -
-                ' exactly Service1's exit semantics (EffectiveExit parity), so the
-                ' pair never disagree. B4: expiry is measured against the service-
-                ' written HighWater mark (parsed inside EffectiveExit; unparseable
-                ' => MinValue => NOT ended), never raw DateTime.Now, so a rolled
-                ' clock can't stand the guardian down. C3b: folding the partner-code
-                ' UnlockedAt in is LOAD-BEARING - the guardian must not resurrect a
-                ' just-code-unlocked block. (Ledger 319 + its follow-up: the cooling-off
-                ' arm, once LOAD-BEARING for the same reason, is gone from both copies -
-                ' there is no cooling-off teardown left to race.)
-                '
-                ' v1.1 S4: the stand-down is now the AND of two independent exits, i.e.
-                ' blockActive is their OR - the v9 residual must have exited AND no slot may
-                ' hold. AnyBlockHeld can only ever ADD a hold, so that disjunct is a pure
-                ' widening.
-                '
-                ' P44: scheduleArmed is passed FALSE and the global [Schedule] Spec is no
-                ' longer read at all - the raw slot floor replaces that legacy floor, and v10
-                ' moves the rule to each slot's own ScheduleSpec, which the floor sees. An OPEN
-                ' window still holds HARD through scheduleActiveUntil, and every slot-borne
-                ' schedule holds through the floor and [Guard] ArmedCount.
-                '
-                ' THE ONE NARROWING THIS COSTS, argued rather than hidden: a v9-shaped
-                ' schedule-only config - which today's `monkmode schedule` still writes, until
-                ' S5 makes a schedule a slot - has NO slots, so BETWEEN windows nothing holds
-                ' here any more and the guardian exits at a window's close instead of surviving
-                ' to the next one. It is bounded: the SERVICE's own peer-spawn gate is
-                ' enforcementHeld = BlockHeld OrElse slotsHeld, and for that config BlockHeld is
-                ' already False between windows - so the service would not respawn a guardian
-                ' killed in that gap either, and after a reboot in the gap none exists at all.
-                ' S4 therefore ALIGNS the guardian's stand-down with the service's own notion of
-                ' "enforcement held" rather than leaving the two halves disagreeing. Inside a
-                ' window, and for every slot-borne block, nothing changes.
-                Dim blockActive As Boolean =
-                    (Not Guardian.EffectiveExit(untilText:=until, unlockedAtText:=unlockedAt, scheduleActiveUntilText:=scheduleActiveUntil, highWaterText:=highWater, graceSeconds:=ExpiryGraceSeconds, macValid:=macValid, scheduleArmed:=False)) OrElse
-                    Guardian.AnyBlockHeld(guardHoldUntil, guardArmedCount, rawFloorHeld, highWater, macValid)
-                If Not blockActive Then
-                    ' Genuinely expired (parsed, past end time, valid MAC): stand
-                    ' down for good. The service's stopMe() also kills us at
-                    ' expiry; this is the fallback if we outlive that.
-                    Exit Do
-                End If
-
-                TryRestartService(blockActive)
-                TryRelaunchNotifier(blockActive)
-            Loop
+            RunWatchdog(AddressOf ReadBlock, AddressOf Thread.Sleep, AddressOf TryRestartService,
+                        Function() Process.GetProcessesByName(NotifierProcessName).Length,
+                        AddressOf File.Exists, AddressOf LaunchInActiveUserSession)
         Finally
             ' Nothing when we are guarding unclaimed (squatter, or a claim attempt
             ' that threw); the claim is otherwise a handle the kernel frees with the
@@ -204,39 +139,56 @@ Module Program
         End Try
     End Sub
 
-    ' AppDomain.UnhandledException backstop (fail-closed on crash). The guardian
-    ' holds no hosts/registry/config state of its own - it only READS the ini and
-    ' drives the SCM/notifier - so its own crash leaves nothing fail-OPEN. But its
-    ' whole purpose is to keep the enforcement core alive, so if an exception is
-    ' about to kill it, make ONE best-effort pass to (re)start the MONKMODE service
-    ' while the block is still active before dying - so the guardian's own death
-    ' never leaves the service down. Reuses the EXACT fail-closed gates the loop
-    ' uses (ReadBlockState fails CLOSED on any read/MAC error; the HighWater asOf;
-    ' Guardian.EffectiveBlockHasExpired; Guardian.ShouldRestartService inside
-    ' TryRestartService). The service reciprocally re-spawns the guardian
-    ' (ShouldRestartPeer), so this is defence-in-depth. Never throws.
+    ' A door arm leaves the user session to us. Only the normal tick can restart or exit.
+    Friend Sub RunWatchdog(read As Func(Of BlockState), sleep As Action(Of Integer),
+                           restartService As Action(Of Boolean), notifierCount As Func(Of Integer),
+                           exeExists As Func(Of String, Boolean), launch As Action(Of String))
+        Dim blockActive As Boolean = ReadBlockActive(read)
+        If blockActive Then TryRelaunchNotifier(blockActive, notifierCount, exeExists, launch)
+
+        Do
+            sleep(TickIntervalMs)
+            blockActive = ReadBlockActive(read)
+            If Not blockActive Then Exit Do
+
+            restartService(blockActive)
+            TryRelaunchNotifier(blockActive, notifierCount, exeExists, launch)
+        Loop
+    End Sub
+
+    Private Function ReadBlockActive(read As Func(Of BlockState)) As Boolean
+        Try
+            Return read().IsActive()
+        Catch ex As Exception
+            Return True ' A failed read never stands us down.
+        End Try
+    End Function
+
+    Friend Structure BlockState
+        Friend UntilText, HighWater, UnlockedAt, ScheduleActiveUntil As String
+        Friend GuardHoldUntil, GuardArmedCount As String
+        Friend RawFloorHeld, MacValid As Boolean
+
+        ' Both the v9 residual and the S4 slots must be done. P44: the raw slot floor
+        ' replaces the global schedule spec. An open window still holds via ActiveUntil.
+        Friend Function IsActive() As Boolean
+            Return Not Guardian.EffectiveExit(UntilText, UnlockedAt, ScheduleActiveUntil, HighWater,
+                                              ExpiryGraceSeconds, MacValid, scheduleArmed:=False) OrElse
+                   Guardian.AnyBlockHeld(GuardHoldUntil, GuardArmedCount, RawFloorHeld, HighWater, MacValid)
+        End Function
+    End Structure
+
+    Private Function ReadBlock() As BlockState
+        Dim state As BlockState
+        ReadBlockState(state.UntilText, state.HighWater, state.UnlockedAt, state.ScheduleActiveUntil,
+                       state.GuardHoldUntil, state.GuardArmedCount, state.RawFloorHeld, state.MacValid)
+        Return state
+    End Function
+
+    ' Last best-effort service check on crash, using the same state as the loop.
     Private Sub OnUnhandledException(ByVal sender As Object, ByVal e As UnhandledExceptionEventArgs)
         Try
-            Dim until As String = ""
-            Dim highWater As String = ""
-            Dim unlockedAt As String = ""
-            Dim scheduleActiveUntil As String = ""
-            Dim guardHoldUntil As String = ""
-            Dim guardArmedCount As String = ""
-            Dim rawFloorHeld As Boolean = False
-            Dim macValid As Boolean = False
-            ReadBlockState(until, highWater, unlockedAt, scheduleActiveUntil,
-                           guardHoldUntil, guardArmedCount, rawFloorHeld, macValid)
-            ' C3b/C5b: same EffectiveExit gate as the loop - the dying guardian must
-            ' not restart the service into a block that was code-unlocked
-            ' OR whose scheduled window has closed (nor stand down mid-window: an open
-            ' window holds via ScheduleActive). v1.1 S4: and the SAME AnyBlockHeld fold, so
-            ' the dying guardian's last act also covers a machine whose only live blocks are
-            ' SLOTS the v9 residual never mentions - byte-for-byte the loop's expression.
-            Dim blockActive As Boolean =
-                (Not Guardian.EffectiveExit(untilText:=until, unlockedAtText:=unlockedAt, scheduleActiveUntilText:=scheduleActiveUntil, highWaterText:=highWater, graceSeconds:=ExpiryGraceSeconds, macValid:=macValid, scheduleArmed:=False)) OrElse
-                Guardian.AnyBlockHeld(guardHoldUntil, guardArmedCount, rawFloorHeld, highWater, macValid)
-            TryRestartService(blockActive)
+            TryRestartService(ReadBlock().IsActive())
         Catch ex As Exception
         End Try
     End Sub
@@ -467,12 +419,12 @@ Module Program
         End Try
     End Sub
 
-    Private Sub TryRelaunchNotifier(ByVal blockActive As Boolean)
+    Private Sub TryRelaunchNotifier(blockActive As Boolean, notifierCount As Func(Of Integer),
+                                    exeExists As Func(Of String, Boolean), launch As Action(Of String))
         Try
             Dim notifierExe As String = Path.Combine(AppContext.BaseDirectory, NotifierExeName)
-            Dim count As Integer = Process.GetProcessesByName(NotifierProcessName).Length
-            If Guardian.ShouldRelaunchNotifier(count, blockActive, File.Exists(notifierExe)) Then
-                LaunchInActiveUserSession(notifierExe)
+            If Guardian.ShouldRelaunchNotifier(notifierCount(), blockActive, exeExists(notifierExe)) Then
+                launch(notifierExe)
             End If
         Catch ex As Exception
             ' Best effort - retry next tick.
