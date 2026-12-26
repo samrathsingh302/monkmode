@@ -384,12 +384,14 @@ public class UrlSubmissionTests
         }
         Assert.False(Beat(ini, readConfig: Read).Performed);
         Assert.True(rechecked);
-        Assert.Single(browser.Writes);
+        // Any text in a bar we hold is his stray key, so it gets the full three writes.
+        Assert.Equal(change == "other text" ? 3 : 1, browser.Writes.Count);
         Assert.Empty(browser.Posts);
         Assert.Empty(credits);
-        if (change == "other text") Assert.Equal("my draft", browser.Text);
 
         browser.At = null;
+        browser.Writes.Clear();
+        browser.Writes.Add(Page);
         browser.Front = browser.Window;
         browser.Process = "brave";
         browser.Text = Page + "k";
@@ -444,19 +446,21 @@ public class UrlSubmissionTests
     [InlineData("tab")]
     [InlineData("ended")]
     [InlineData("scheme revealed")]
-    public void TheFirstWriteStillNeedsTheBlockedPageAfterTakingFocus(string change)
+    public void FocusStillNeedsTheBlockedPageAndTheFirstWriteALiveRule(string change)
     {
         var ini = Block();
+        int reads = 0;
         browser.Text = Host;
         browser.At = step =>
         {
+            if (change == "tab" && step == "read" && ++reads == 2) browser.Text = "https://example.org/";
             if (step != "focus") return;
-            if (change == "tab") browser.Text = "https://example.org/";
             if (change == "ended") ini.SetKeyValue("Time", "HighWater", Stamp(60));
             if (change == "scheme revealed") browser.Text = Home;
         };
         bool sameHit = change == "scheme revealed";
         Assert.Equal(sameHit, Beat(ini).Performed);
+        Assert.Equal(change == "tab" ? 0 : 1, browser.FocusCalls);
         Assert.Equal(sameHit ? 1 : 0, browser.Writes.Count);
         Assert.Equal(sameHit ? 2 : 0, browser.Posts.Count);
         Assert.Equal(sameHit ? 1 : 0, credits.Count);
@@ -467,7 +471,6 @@ public class UrlSubmissionTests
     [InlineData("click after focus check")]
     [InlineData("front")]
     [InlineData("process")]
-    [InlineData("draft")]
     public void LosingTheBarDuringReadbackStopsACorrectedEnter(string change)
     {
         var ini = Block();
@@ -481,7 +484,6 @@ public class UrlSubmissionTests
             if (change == "focus" || (change == "click after focus check" && checkedFocus)) browser.Focused = false;
             if (change == "front") browser.Front++;
             if (change == "process") browser.Process = "notepad";
-            if (change == "draft") browser.Text = "a different draft";
         };
         Assert.False(Beat(ini).Performed);
         Assert.Equal(new[] { Page, Page }, browser.Writes);
@@ -1138,23 +1140,23 @@ public class UrlSubmissionTests
         Assert.Single(credits);
     }
 
-    [Fact]
-    public void AUserEditWhileRetakingFocusIsNotOverwritten()
+    [Theory]
+    [InlineData("read", false)]    // he typed it himself before we touched the bar
+    [InlineData("focus", true)]    // his key fell into the bar we had just selected
+    public void ARetryOverwritesOnlyWhatLandsAfterItTakesFocus(string when, bool ours)
     {
         var ini = Block();
         Miss(ini);
-        browser.At = step => { if (step == "focus") browser.Text = "new draft"; };
-        Assert.False(Beat(ini, Start + 6_000).Performed);
-        Assert.Equal("new draft", browser.Text);
-        Assert.Equal(2, browser.FocusCalls);
-        Assert.Single(browser.Writes);
-        Assert.Equal(2, browser.Posts.Count);
-        Assert.Empty(credits);
+        int reads = 0;
+        browser.At = step => { if (step == when && (ours || ++reads == 3)) browser.Text = "new draft"; };
+        Assert.Equal(ours, Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(ours ? Page : "new draft", browser.Text);
+        Assert.Equal(ours ? 2 : 1, browser.FocusCalls);
+        Assert.Equal(ours ? 2 : 1, browser.Writes.Count);
+        Assert.Equal(ours ? 1 : 0, credits.Count);
         browser.At = null;
         browser.Text = Page;
-        Assert.True(Beat(ini, Start + 12_000).Performed);
-        Assert.Equal(new[] { Page, Page }, browser.Writes);
-        Assert.Equal(4, browser.Posts.Count);
+        Assert.Equal(!ours, Beat(ini, Start + 12_000).Performed);
         Assert.Equal(Home, Assert.Single(credits));
     }
 
@@ -1596,5 +1598,349 @@ public class UrlSubmissionTests
         Assert.Equal(3, browser.Writes.Count);
         Assert.Equal(4, browser.Posts.Count);
         Assert.Single(credits);
+    }
+
+    // ---- Build 5: his keys and clicks at every step of an attempt ----
+
+    // One tab in a real-enough browser: focus selects everything, a key replaces the
+    // selection, a click leaves the bar, and Enter goes to whatever has focus.
+    private sealed class Tab
+    {
+        public string Text = Host, Title = Host + " WhatsApp - Brave";
+        public bool Focused, Selected, HasTitle = true, Reached, EnterInPage;
+        public int Taps, FocusCalls, Writes, Waited;
+        public Action<int>? Hands;
+        public Action? BeforeEnter;
+        public readonly List<string> Sent = new();
+
+        public void Key(char c) { if (Focused) { Text = Selected ? c.ToString() : Text + c; Selected = false; } }
+        public void Backspace() { if (Focused) { Text = Selected || Text == "" ? "" : Text[..^1]; Selected = false; } }
+        public void Click() => Focused = Selected = false;
+        public void Do(string act)
+        {
+            foreach (char c in act)
+                if (c == '<') Backspace(); else if (c == '!') Click(); else Key(c);
+        }
+
+        // Before and after the effect of every call the watcher makes.
+        private T Step<T>(Func<T> effect)
+        {
+            Hands?.Invoke(++Taps);
+            T result = effect();
+            Hands?.Invoke(++Taps);
+            return result;
+        }
+
+        public Watch.AddressBar Open() => new((nint)7)
+        {
+            Foreground = () => Step(() => (nint)7),
+            ProcessName = _ => Step(() => "brave"),
+            ReadValue = () => Step(() => Text),
+            Title = HasTitle ? () => Step(() => Title) : null,
+            TakeFocus = () => Step(() => { FocusCalls++; if (!Focused) Focused = Selected = true; return 0; }),
+            SetValue = v => Step(() => { Writes++; Text = v; Selected = false; return 0; }),
+            HasFocus = () => Step(() => Focused),
+            Post = (h, m, k, d) => Step(() =>
+            {
+                if (m != 0x100) return true;
+                BeforeEnter?.Invoke();
+                if (!Focused) { EnterInPage = true; return true; }
+                Sent.Add(Text);
+                Reached = Text.StartsWith("file:///") && Text.Contains("blocked.html#h=" + Host);
+                Text = Text.Replace("file:///", "");
+                Title = Host + " blocked - MonkMode - Brave";
+                Click();
+                return true;
+            }),
+            Tick = () => Waited,
+            Pause = ms => Waited += ms
+        };
+    }
+
+    private long TabBeats(Tab tab, Func<Ini?> config, long tick, int beats)
+    {
+        for (int i = 0; i < beats && !tab.Reached; i++, tick += 2_000) Beat(null, tick, readConfig: config, readBar: tab.Open);
+        return tick;
+    }
+
+    [Theory]
+    [InlineData("k", false)]
+    [InlineData("<", false)]
+    [InlineData("!", false)]
+    [InlineData("k!", false)]
+    [InlineData("<!", false)]
+    [InlineData("hello<<", false)]
+    [InlineData("<<<<<!", false)]
+    [InlineData("k", true)]
+    [InlineData("<", true)]
+    [InlineData("!", true)]
+    [InlineData("k!", true)]
+    [InlineData("<!", true)]
+    [InlineData("hello<<", true)]
+    [InlineData("<<<<<!", true)]
+    public void WhateverHeDoesAtAnyStepThePageStillMoves(string act, bool title)
+    {
+        for (int at = 1; ; at++)
+        {
+            watcher = new(s => s);
+            credits.Clear();
+            var tab = new Tab { HasTitle = title };
+            tab.Hands = n => { if (n == at) tab.Do(act); };
+            var ini = Block();
+            long tick = TabBeats(tab, () => { tab.Hands?.Invoke(++tab.Taps); return ini; }, Start, 8);
+            string where = $"step {at}: text={tab.Text} writes={tab.Writes}";
+            // Without the title a click between the last check and Enter still looks sent.
+            if (!title && act == "!" && tab.EnterInPage) continue;
+            Assert.True(tab.Reached, where);
+            Assert.All(tab.Sent, s => Assert.StartsWith(Page[..^5], s));
+            Assert.True(credits.Count <= 1, where);
+            int writes = tab.Writes;
+            bool acted = tab.Taps >= at;
+            tab.Hands = null;
+            tab.Reached = false;
+            TabBeats(tab, () => ini, tick + 6_000, 8);     // the block page is left alone
+            Assert.False(tab.Reached, where);
+            Assert.Equal(writes, tab.Writes);
+            if (!acted) { Assert.True(at > 20); return; }  // walked past the last step
+        }
+    }
+
+    [Theory]
+    [InlineData("k", "!")]
+    [InlineData("k", "k")]
+    [InlineData("<", "!")]
+    [InlineData("<", "<")]
+    [InlineData("k", "<")]
+    [InlineData("k", "h!")]
+    public void TwoSeparateActsAtAnyTwoStepsStillMoveThePage(string first, string second)
+    {
+        bool acted = true;
+        for (int a = 1; acted; a++)
+            for (int b = a + 1; ; b++)
+            {
+                watcher = new(s => s);
+                credits.Clear();
+                var tab = new Tab();
+                tab.Hands = n => { if (n == a) tab.Do(first); if (n == b) tab.Do(second); };
+                var ini = Block();
+                TabBeats(tab, () => { tab.Hands(++tab.Taps); return ini; }, Start, 12);
+                Assert.True(tab.Reached, $"steps {a},{b}: text={tab.Text} writes={tab.Writes}");
+                Assert.True(credits.Count <= 1);
+                acted = tab.Taps >= a;
+                if (tab.Taps < b) break;
+            }
+    }
+
+    // The two reported dead ends, with him clicking back into the page after every beat.
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("k", "")]
+    [InlineData("", "k")]
+    [InlineData("", "%2014%20m")]
+    [InlineData("", "<")]
+    [InlineData("<", "<")]
+    public void TheReportedStrandingsMoveOnTheFirstBeat(string afterFocus, string afterWrite)
+    {
+        int writes = 0;
+        browser.At = step =>
+        {
+            if (step == "foreground" && browser.Focused && browser.Writes.Count == 0 && afterFocus != "")
+                browser.Text = afterFocus == "<" ? "" : afterFocus;
+            if (step == "typed" && writes++ == 0) browser.Text = afterWrite == "<" ? Page[..^1] : Page + afterWrite;
+        };
+        Assert.True(Beat(Block()).Performed);
+        Assert.Equal(Page, browser.Text);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Equal(Home, Assert.Single(credits));
+    }
+
+    // An attempt that never got to write, because the rules could not be read just then.
+    private void LeaveInBar(string text, Ini ini)
+    {
+        browser.At = step => { if (step == "focus") browser.Text = text; };
+        Assert.False(Beat(ini, readConfig: () => browser.FocusCalls > 0 ? null : ini).Performed);
+        Assert.Empty(browser.Writes);
+        browser.At = null;
+        browser.Focused = false;
+    }
+
+    [Theory]
+    [InlineData("k", "k", true)]
+    [InlineData("k", "kettle on?", true)]
+    [InlineData("k", "K", false)]
+    [InlineData("k", "my k", false)]
+    [InlineData("k", "https://kayak.com/", false)]
+    [InlineData("k", "kayak.com/flights", false)]   // a page, not more typing
+    [InlineData("", "", true)]
+    [InlineData("", "hello", false)]
+    [InlineData("", "https://example.org/", false)]
+    [InlineData("kayak.com", "kayak.com", true)]     // inline completion
+    [InlineData("kayak.com", "kayak.com/flights", false)]
+    public void OnlyTheTextLeftOrMoreTypingAfterItIsOurs(string left, string later, bool ours)
+    {
+        var ini = Block();
+        LeaveInBar(left, ini);
+        browser.Text = later;
+        Assert.False(Beat(ini, Start + 4_000).Performed);
+        Assert.Equal(1, browser.FocusCalls);
+        Assert.Equal(ours, Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(ours ? 1 : 0, browser.Writes.Count);
+        Assert.Equal(ours ? 2 : 1, browser.FocusCalls);
+        if (!ours) Assert.Equal(later, browser.Text);
+    }
+
+    [Fact]
+    public void ALeftKeyIsDroppedWhenTheRuleEnds()
+    {
+        var ini = Block();
+        LeaveInBar("k", ini);
+        Assert.False(Beat(Block("other.example"), Start + 6_000).Performed);
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal("k", browser.Text);
+        Assert.Empty(browser.Writes);
+    }
+
+    [Fact]
+    public void AKeyAsTheRuleEndsIsLeftAlone()
+    {
+        var ini = Block();
+        var ended = Block();
+        ended.SetKeyValue("Time", "HighWater", Stamp(60));
+        browser.At = step => { if (step == "focus") browser.Text = "k"; };
+        Assert.False(Beat(ini, readConfig: () => browser.FocusCalls > 0 ? ended : ini).Performed);
+        browser.At = null;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal("k", browser.Text);
+        Assert.Equal(1, browser.FocusCalls);
+        Assert.Empty(browser.Writes);
+    }
+
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(40, true)]
+    [InlineData(int.MaxValue, false)]     // down to "file:///": too little to call ours
+    public void BackspacesAfterAMissStillBelongToTheAttempt(int removed, bool ours)
+    {
+        var ini = Block();
+        Miss(ini);
+        browser.Text = Page[..Math.Max("file:///".Length - 1, Page.Length - Math.Min(removed, Page.Length))];
+        Assert.Equal(ours, Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(ours ? 2 : 1, browser.Writes.Count);
+    }
+
+    [Theory]
+    [InlineData("kk", true)]
+    [InlineData("what?", true)]
+    [InlineData("so / or ok", true)]
+    [InlineData("direct/inbox/", false)]
+    [InlineData("p/abc?x=1", false)]
+    public void AnAddressPastedOnTheAllowedSiteIsNotTheMissedOne(string suffix, bool ours)
+    {
+        const string target = "https://instagram.com/";
+        var ini = Block("instagram.com/reels");
+        browser.Text = "instagram.com/reels/42";
+        Miss(ini);
+        browser.Text = target + suffix;
+        Assert.Equal(ours, Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(ours ? 2 : 1, browser.Writes.Count);
+        if (!ours) Assert.Equal(target + suffix, browser.Text);
+    }
+
+    [Theory]
+    [InlineData("hello", "(3) WhatsApp - Brave", true)]        // the same page, now with unread messages
+    [InlineData("", "WhatsApp - Brave", true)]
+    [InlineData("hello", "Example - Brave", false)]
+    [InlineData("hello", "", false)]
+    [InlineData("https://example.org/", "WhatsApp - Brave", false)]
+    [InlineData("example.org/a", "WhatsApp - Brave", false)]
+    [InlineData("C:/notes.txt", "WhatsApp - Brave", false)]
+    public void TheUnchangedPageTitleShowsTheBlockedPageIsStillBehindTheBar(string text, string title, bool ours)
+    {
+        // Focus was taken and the pass ended there. Only later did his typing replace the address.
+        var ini = Block();
+        var tab = new Tab { Title = "(1) WhatsApp - Brave", Text = Home };
+        Beat(null, Start, readConfig: () => tab.FocusCalls > 0 ? null : ini, readBar: tab.Open);
+        Assert.Equal(1, tab.FocusCalls);
+        Assert.Equal(0, tab.Writes);
+        tab.Text = text;
+        tab.Title = title;
+        Beat(ini, Start + 6_000, readBar: tab.Open);
+        Assert.Equal(ours, tab.Reached);
+        Assert.Equal(ours ? 1 : 0, tab.Writes);
+        Assert.Equal(ours ? 2 : 1, tab.FocusCalls);
+    }
+
+    [Fact]
+    public void AnotherTabsAddressIsNeverRememberedAsWhatWasLeft()
+    {
+        var ini = Block();
+        browser.At = step =>
+        {
+            if (step != "focused") return;
+            browser.Focused = false;                  // a click on another tab
+            browser.Text = "https://example.org/";
+        };
+        Assert.False(Beat(ini).Performed);
+        browser.At = null;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal("https://example.org/", browser.Text);
+        Assert.Empty(browser.Writes);
+        browser.Text = Home;
+        Assert.True(Beat(ini, Start + 12_000).Performed);
+    }
+
+    [Fact]
+    public void AClickJustBeforeEnterIsNotCountedAsSent()
+    {
+        var ini = Block("", Host);
+        var tab = new Tab();
+        tab.BeforeEnter = tab.Click;
+        Assert.False(Beat(ini, readBar: tab.Open).Performed);
+        Assert.True(tab.EnterInPage);
+        Assert.InRange(tab.Waited, 500, 550);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+        tab.BeforeEnter = null;
+        Assert.True(Beat(ini, Start + 6_000, readBar: tab.Open).Performed);
+        Assert.Equal(Page, Assert.Single(tab.Sent));
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("k")]
+    public void ABrowserThatKeepsTheSchemeIsConfirmedByTheNewTitle(string gap)
+    {
+        var ini = Block();
+        string title = "WhatsApp - Brave";
+        browser.At = step =>
+        {
+            if (step == "down") browser.Text += gap;
+            if (step == "wait" && browser.Waited >= 100) title = "blocked - Brave";
+        };
+        Watch.AddressBar Open() { var bar = browser.Open(); bar.Title = () => title; return bar; }
+        Assert.True(Beat(ini, readBar: Open).Performed);
+        Assert.False(Beat(ini, Start + 6_000, readBar: Open).Performed);
+        Assert.Single(credits);
+        Assert.Single(browser.Writes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnUntouchedAttemptNeverDisplacesARealEdit(bool title)
+    {
+        var ini = Block(Host + "|instagram.com/reels");
+        Miss(ini);
+        browser.Text = "instagram.com/reels/42";
+        browser.CanFocus = browser.Focused = false;
+        Watch.AddressBar Open() { var bar = browser.Open(); if (title) bar.Title = () => "Instagram"; return bar; }
+        Assert.False(Beat(ini, Start + 6_000, readBar: Open).Performed);
+        browser.CanFocus = true;
+        browser.Text = Page + "k";
+        Assert.True(Beat(ini, Start + 12_000, readBar: Open).Performed);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(Home, Assert.Single(credits));
     }
 }

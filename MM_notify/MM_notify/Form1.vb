@@ -734,7 +734,7 @@ Public Class Form1
         Dim myStart As Long = Math.Max(1L, Environment.TickCount64)
         If Not watcher.TryStart(myStart) Then Return
         Try
-            Dim queued = System.Threading.ThreadPool.QueueUserWorkItem(
+            System.Threading.ThreadPool.QueueUserWorkItem(
                 Sub()
                     Try
                         RunUrlWatchPass(myStart)
@@ -743,9 +743,8 @@ Public Class Form1
                         watcher.Release(myStart)
                     End Try
                 End Sub)
-            If Not queued Then watcher.Release(myStart)
         Catch ex As Exception
-            ' The queue itself refused. Re-open the latch and wait for the next beat.
+            ' The queue refuses only by throwing. Re-open the latch and wait for the next beat.
             watcher.Release(myStart)
         End Try
     End Sub
@@ -823,11 +822,41 @@ Public Class Form1
             Public Pattern As String = ""
             Public Site As String = ""
             Public Line As String = ""
+            ' The browser window's title at the hit: the page BEHIND the bar, which
+            ' typing in the bar cannot change. "" when it could not be read.
+            Public Title As String = ""
+            Public Written As Boolean     ' Target has been put in the bar
+            Public Left As String         ' what an attempt left in the bar instead, else Nothing
+            Public Posted As Boolean      ' the current attempt got as far as Enter
+            Public Retired As Boolean     ' its rule ended
 
-            ' A key or inline completion can extend our unsent edit. Only the
-            ' exact target may be submitted, even when we recognise the prefix.
-            Public Function OwnsText(ByVal text As String) As Boolean
-                Return text IsNot Nothing AndAlso text.StartsWith(Target, StringComparison.Ordinal)
+            Public Function OnSamePage(ByVal pageTitle As String) As Boolean
+                Return Title <> "" AndAlso String.Equals(Title, pageTitle, StringComparison.Ordinal)
+            End Function
+
+            ' Is this text here because of our unfinished attempt? Then the blocked page
+            ' is still behind it. An ADDRESS can also be a page he has since opened, so
+            ' that needs more than a shared beginning.
+            Public Function OwnsText(ByVal text As String, ByVal pageTitle As String, ByVal exeFolder As String) As Boolean
+                If text Is Nothing OrElse UrlWatch.IsBlockPageAddress(text, exeFolder) Then Return False
+                If Written Then
+                    If text.StartsWith(Target, StringComparison.Ordinal) Then
+                        If Target.StartsWith("file:", StringComparison.Ordinal) OrElse
+                           Not UrlWatch.ExtendsAddress(text.Substring(Target.Length)) Then Return True
+                    ElseIf Target.StartsWith(text, StringComparison.Ordinal) AndAlso
+                           text.Length > Target.IndexOf("://", StringComparison.Ordinal) + 3 Then
+                        Return True
+                    End If
+                End If
+                Dim same As Boolean = OnSamePage(pageTitle)
+                Dim address As Boolean = UrlWatch.LooksLikeAddress(text)
+                If Left IsNot Nothing Then
+                    If String.Equals(text, Left, StringComparison.Ordinal) Then
+                        Return same OrElse Not address OrElse Title = "" OrElse pageTitle = ""
+                    End If
+                    If Left <> "" AndAlso text.StartsWith(Left, StringComparison.Ordinal) AndAlso (same OrElse Not address) Then Return True
+                End If
+                Return same AndAlso Not address
             End Function
         End Class
 
@@ -845,6 +874,10 @@ Public Class Form1
                 Sites = RawSiteSlots(ini, readStamp)
                 Urls = RawUrlSlots(ini, readStamp)
             End Sub
+
+            Public Function IsHit(ByVal text As String) As Boolean
+                Return UrlWatch.TickDecide("brave", Patterns, Sites, Mark, 0, 0, Function() text).Kind <> UrlWatch.WatchHitKind.None
+            End Function
 
             Public Function IsLive(ByVal plan As Redirect) As Boolean
                 If plan.Site <> "" Then Return UrlWatch.SiteCoverageFor(plan.Site, Sites, Mark).Covered
@@ -935,7 +968,7 @@ Public Class Form1
                 If plan IsNot Nothing Then
                     address = ReadEdit(bar, current)
                     If address Is Nothing Then Return outcome
-                    If plan.OwnsText(address) Then
+                    If plan.OwnsText(address, UrlWatch.PageTitle(bar), exeFolder) Then
                         ' Either side can change during a slow read of the other.
                         rulesNow = ReadRules(myStart, readConfig, plan)
                         If rulesNow Is Nothing Then Return outcome
@@ -943,7 +976,7 @@ Public Class Form1
                         If address Is Nothing Then Return outcome
                     End If
                     ' A window can show a different tab for any number of beats.
-                    If Not plan.OwnsText(address) Then plan = Nothing
+                    If Not plan.OwnsText(address, UrlWatch.PageTitle(bar), exeFolder) Then plan = Nothing
                 End If
 
                 Dim retry As Boolean = plan IsNot Nothing
@@ -960,10 +993,24 @@ Public Class Form1
                     If hit.Kind = UrlWatch.WatchHitKind.None Then Return outcome
                     ' With no block page the fallback can be a hit in the raw URL
                     ' union. Don't turn the edit just retired into a fresh hit.
-                    If Array.Exists(edits, Function(p) p.Window = bar.Window AndAlso p.OwnsText(address)) Then Return outcome
+                    Dim title As String = UrlWatch.PageTitle(bar)
+                    If Array.Exists(edits, Function(p) p.Window = bar.Window AndAlso p.OwnsText(address, title, exeFolder)) Then Return outcome
                     plan = PlanForHit(rulesNow, hit, nowUtc, zone, exeFolder)
                     If plan Is Nothing Then Return outcome
                     plan.Window = bar.Window
+                    plan.Title = title
+                End If
+
+                If perform Is Nothing Then
+                    ' The last look before focus. From here back, nothing has been touched.
+                    Dim before = ReadEdit(bar, current)
+                    If before Is Nothing Then Return outcome
+                    If retry Then
+                        If Not plan.OwnsText(before, UrlWatch.PageTitle(bar), exeFolder) Then Return outcome
+                    ElseIf UrlWatch.NormalizeUrlForMatch(before) <> UrlWatch.NormalizeUrlForMatch(address) Then
+                        Return outcome
+                    End If
+                    address = before
                 End If
 
                 ' P60 bounds attempts, including focus refusals and missed keys.
@@ -974,12 +1021,15 @@ Public Class Form1
                 If perform IsNot Nothing Then
                     If Not perform(plan.Target) Then Return outcome
                 Else
-                    If Not UrlWatch.CanAct(bar, current) Then Return outcome
                     Dim exact, seen As Boolean
+                    plan.Posted = False
                     UrlWatch.PerformRedirectSteps(bar.TakeFocus,
-                        Sub() exact = TypeAndVerify(myStart, plan, bar, readConfig, rulesNow, retry, address),
+                        Sub() exact = TypeAndVerify(myStart, plan, bar, readConfig, If(retry, Nothing, rulesNow), address),
                         Sub() seen = exact AndAlso Submit(myStart, plan, bar, current, exeFolder))
-                    If Not seen Then Return outcome
+                    If Not seen Then
+                        RememberLeftover(myStart, plan, bar, rulesNow, exeFolder)
+                        Return outcome
+                    End If
                 End If
 
                 SyncLock gate
@@ -998,13 +1048,21 @@ Public Class Form1
 
         Private Sub Forget(ByVal myStart As Long, ByVal plan As Redirect)
             SyncLock gate
-                If startedAt = myStart Then pending.Remove(plan)
+                If startedAt <> myStart Then Return
+                pending.Remove(plan)
+                plan.Retired = True
             End SyncLock
+        End Sub
+
+        ' Call under the lock. One edit per window, the newest.
+        Private Sub Remember(ByVal plan As Redirect)
+            pending.RemoveAll(Function(p) p.Window = plan.Window AndAlso p IsNot plan)
+            If Not pending.Contains(plan) Then pending.Add(plan)
         End Sub
 
         Private Shared Function ReadEdit(ByVal bar As UrlWatch.AddressBar, ByVal current As Func(Of Boolean)) As String
             Dim value = bar.ReadValue()
-            If String.IsNullOrEmpty(value) OrElse Not UrlWatch.CanAct(bar, current) Then Return Nothing
+            If value Is Nothing OrElse Not UrlWatch.CanAct(bar, current) Then Return Nothing
             Return value
         End Function
 
@@ -1034,65 +1092,64 @@ Public Class Form1
             Return snapshot
         End Function
 
-        ' Take focus once per attempt. Correct an appended key immediately while
-        ' focus holds. A click back into the page leaves the edit for a later beat.
+        ' Focus was just taken, and that selected the whole address. While the bar keeps
+        ' focus in the front window, any text in it is a key he meant for the page, so
+        ' write over it whatever it says. Only the exact target may be submitted.
         Private Function TypeAndVerify(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
-                                       ByVal readConfig As Func(Of IniFile), ByVal rulesNow As Rules,
-                                       ByVal retry As Boolean, ByVal original As String) As Boolean
+                                       ByVal readConfig As Func(Of IniFile), ByVal hitRules As Rules,
+                                       ByVal before As String) As Boolean
             Const maxWrites As Integer = 3
             For attempt As Integer = 1 To maxWrites
-                Dim live = ReadRules(myStart, readConfig, plan, If(retry, Nothing, rulesNow))
-                If live Is Nothing Then Return False
-                Dim before = bar.ReadValue()
-                If retry Then
-                    If Not plan.OwnsText(before) Then Return False
-                ElseIf UrlWatch.NormalizeUrlForMatch(before) <> UrlWatch.NormalizeUrlForMatch(original) Then
-                    ' Focus can reveal the scheme, but a different tab is not our hit.
-                    Return False
-                End If
-                If Not bar.HasFocus() OrElse Not UrlWatch.IsForegroundBrowser(bar) Then Return False
-                If Not WriteTarget(myStart, plan, bar, retry, before) Then Return False
+                If ReadRules(myStart, readConfig, plan, hitRules) Is Nothing Then Return False
+                If Not HoldsBar(bar) Then Return False
+                If Not WriteTarget(myStart, plan, bar, before) Then Return False
 
-                If ReadRules(myStart, readConfig, plan, live) Is Nothing Then Return False
-                ' A key can land during the focus check, and a click can take
-                ' focus back into the page while we read the resulting value.
+                If ReadRules(myStart, readConfig, plan, hitRules) Is Nothing Then Return False
+                ' A key can land during a focus check, and a click can take focus
+                ' back into the page during the read. So look on both sides of it.
                 If Not bar.HasFocus() Then Return False
                 Dim value = bar.ReadValue()
-                If Not bar.HasFocus() OrElse Not UrlWatch.IsForegroundBrowser(bar) Then Return False
+                If Not HoldsBar(bar) Then Return False
                 If String.Equals(value, plan.Target, StringComparison.Ordinal) Then Return True
-                If Not plan.OwnsText(value) Then Return False
-                retry = True
             Next
             Return False
         End Function
 
+        Private Shared Function HoldsBar(ByVal bar As UrlWatch.AddressBar) As Boolean
+            Return bar.HasFocus() AndAlso UrlWatch.IsForegroundBrowser(bar)
+        End Function
+
         ' SetValue can change the bar and then stall inside the provider. Publish the
-        ' edit at the call so a takeover can recognize it. A refused first write
-        ' leaves no retry unless the provider actually put our text in the bar.
+        ' edit at the call so a takeover can recognize it. A refused first write is
+        ' unpublished unless the provider actually put our text in the bar.
         Private Function WriteTarget(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
-                                     ByVal retry As Boolean, ByVal before As String) As Boolean
+                                     ByVal before As String) As Boolean
+            Dim first As Boolean
             SyncLock gate
-                If startedAt <> myStart OrElse (retry AndAlso Not pending.Contains(plan)) Then Return False
+                If startedAt <> myStart Then Return False
+                first = Not plan.Written
                 plan.Writer = myStart
-                If Not retry Then
-                    pending.RemoveAll(Function(p) p.Window = plan.Window)
-                    pending.Add(plan)
-                End If
+                plan.Written = True
+                Remember(plan)
             End SyncLock
             Try
                 bar.SetValue(plan.Target)
                 Return True
             Catch ex As Exception
-                If Not retry Then
+                If first Then
                     Dim wrote As Boolean
                     Try
                         Dim after = bar.ReadValue()
-                        wrote = plan.OwnsText(after) AndAlso Not String.Equals(before, after, StringComparison.Ordinal)
+                        wrote = after IsNot Nothing AndAlso after.StartsWith(plan.Target, StringComparison.Ordinal) AndAlso
+                                Not String.Equals(before, after, StringComparison.Ordinal)
                     Finally
                         ' A stalled first call may fail after takeover. Undo only
                         ' its own reservation, never a subsequent write.
                         SyncLock gate
-                            If Not wrote AndAlso plan.Writer = myStart Then pending.Remove(plan)
+                            If Not wrote AndAlso plan.Writer = myStart Then
+                                plan.Written = False
+                                pending.Remove(plan)
+                            End If
                         End SyncLock
                     End Try
                 End If
@@ -1100,12 +1157,47 @@ Public Class Form1
             End Try
         End Function
 
+        ' Focus was taken and nothing was seen to be sent. Remember what the bar was left
+        ' with, so a later beat still knows the blocked page is behind it.
+        Private Sub RememberLeftover(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                     ByVal rulesNow As Rules, ByVal exeFolder As String)
+            ' After Enter the bar may already show the page it reached. Our target is enough.
+            Dim text As String = Nothing
+            Dim held As Boolean
+            Dim title As String = ""
+            If Not plan.Posted Then
+                Try
+                    text = bar.ReadValue()
+                    title = UrlWatch.PageTitle(bar)
+                    held = HoldsBar(bar)
+                Catch ex As Exception
+                    ' Keep what was read. An unreadable focus counts as lost.
+                End Try
+                If UrlWatch.IsBlockPageAddress(text, exeFolder) OrElse rulesNow.IsHit(text) Then
+                    text = Nothing          ' the usual matching handles these
+                ElseIf UrlWatch.LooksLikeAddress(text) AndAlso
+                       Not If(plan.Title = "" OrElse title = "", held, plan.OnSamePage(title)) Then
+                    text = Nothing          ' another tab's address
+                End If
+            End If
+            SyncLock gate
+                If startedAt <> myStart OrElse plan.Retired Then Return
+                If plan.Posted Then plan.Left = Nothing
+                If text IsNot Nothing Then plan.Left = text
+                ' A key can still land in the selected address after this look. Only the
+                ' title could tell then, and that never displaces a real edit.
+                If plan.Written OrElse plan.Left IsNot Nothing OrElse
+                   (plan.Title <> "" AndAlso Not pending.Exists(Function(p) p.Window = plan.Window)) Then Remember(plan)
+            End SyncLock
+        End Sub
+
         Private Function Submit(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
                                 ByVal current As Func(Of Boolean), ByVal exeFolder As String) As Boolean
             ' The last foreground read can itself stall. Check ownership and
             ' post under one lock, keeping all UIA calls outside it.
             SyncLock gate
                 If startedAt <> myStart OrElse plan.Writer <> myStart Then Return False
+                plan.Posted = True
                 If Not UrlWatch.PressEnter(bar.Window, bar.Post) Then Return False
             End SyncLock
             If Not UrlWatch.SawSubmission(bar, current) Then Return False
@@ -1114,8 +1206,19 @@ Public Class Form1
             Const filePrefix As String = "file:///"
             If Not plan.Target.StartsWith(filePrefix, StringComparison.Ordinal) Then Return True
             Dim shown = ReadEdit(bar, current)
+            ' Our text over the blocked page's own title is an address he clicked away
+            ' from before Enter arrived. Give a real load a moment to change either one.
+            Dim waited As Integer = 0
+            While shown IsNot Nothing AndAlso shown.StartsWith(plan.Target, StringComparison.Ordinal)
+                Dim title As String = UrlWatch.PageTitle(bar)
+                If plan.Title = "" OrElse title = "" Then Return shown.Length = plan.Target.Length
+                If Not plan.OnSamePage(title) Then Return True
+                If waited >= 500 Then Return False
+                bar.Pause(50)
+                waited += 50
+                shown = ReadEdit(bar, current)
+            End While
             If shown Is Nothing Then Return False
-            If plan.OwnsText(shown) Then Return shown.Length = plan.Target.Length
             If shown.StartsWith(filePrefix, StringComparison.OrdinalIgnoreCase) Then shown = shown.Substring(filePrefix.Length)
             Return UrlWatch.IsBlockPageAddress(shown, exeFolder, plan.Target)
         End Function

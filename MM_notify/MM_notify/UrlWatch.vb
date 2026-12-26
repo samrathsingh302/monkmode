@@ -55,6 +55,7 @@ Option Explicit On
 Option Strict Off
 
 Imports System.Runtime.InteropServices
+Imports System.Text.RegularExpressions
 Imports System.Windows.Automation
 
 Friend Module UrlWatch
@@ -644,6 +645,7 @@ Friend Module UrlWatch
         Public HasFocus As Func(Of Boolean)
         Public Foreground As Func(Of IntPtr)
         Public ProcessName As Func(Of IntPtr, String)
+        Public Title As Func(Of String)
         Public Post As PostWindowMessage
         Public Tick As Func(Of Long)
         Public Pause As Action(Of Integer)
@@ -983,7 +985,8 @@ Friend Module UrlWatch
                 ' a visible fragment belonging to a different tab must not count.
                 If submittedTarget IsNot Nothing Then
                     Dim fragment = submittedTarget.IndexOf("#"c)
-                    If fragment < 0 OrElse Not String.Equals(Uri.UnescapeDataString(parts(last).Substring(cut)),
+                    ' A key just before Enter goes with it, so the fragment may be longer.
+                    If fragment < 0 OrElse Not Uri.UnescapeDataString(parts(last).Substring(cut)).StartsWith(
                         Uri.UnescapeDataString(submittedTarget.Substring(fragment)), StringComparison.OrdinalIgnoreCase) Then Return False
                 End If
                 parts(last) = parts(last).Substring(0, cut)
@@ -1149,6 +1152,18 @@ Friend Module UrlWatch
                                  ByVal key As UIntPtr, ByVal data As UIntPtr) As Boolean
     End Function
 
+    <DllImport("user32.dll", EntryPoint:="GetWindowTextW", ExactSpelling:=True, CharSet:=CharSet.Unicode)>
+    Private Function GetWindowText(ByVal h As IntPtr, ByVal text As System.Text.StringBuilder, ByVal size As Integer) As Integer
+    End Function
+
+    '    Not UIA, and for another process's window not a message either: Windows
+    '    returns the title it holds, so a busy browser cannot stall this.
+    Private Function LiveWindowTitle(ByVal h As IntPtr) As String
+        Dim text As New System.Text.StringBuilder(512)
+        GetWindowText(h, text, text.Capacity)
+        Return text.ToString()
+    End Function
+
     '    The process name (no ".exe") behind a window handle, "" when the handle is
     '    Zero or the process has already gone. Callers wrap.
     Private Function ProcessNameOfWindow(ByVal h As IntPtr) As String
@@ -1191,12 +1206,35 @@ Friend Module UrlWatch
                 .ReadValue = Function() vp.Current.Value, .TakeFocus = AddressOf box.SetFocus,
                 .SetValue = AddressOf vp.SetValue, .HasFocus = Function() box.Current.HasKeyboardFocus,
                 .Foreground = AddressOf GetForegroundWindow, .ProcessName = AddressOf ProcessNameOfWindow,
+                .Title = Function() LiveWindowTitle(h),
                 .Post = AddressOf PostMessage, .Tick = Function() Environment.TickCount64,
                 .Pause = AddressOf System.Threading.Thread.Sleep
             }
         Catch ex As Exception
             Return Nothing
         End Try
+    End Function
+
+    ' Which page is showing, whatever is typed in the bar. "(3) WhatsApp" is the same
+    ' page as "WhatsApp". "" when unreadable. Never throws.
+    Friend Function PageTitle(ByVal bar As AddressBar) As String
+        Try
+            If bar Is Nothing OrElse bar.Title Is Nothing Then Return ""
+            Return Regex.Replace(If(bar.Title(), ""), "^\(\d+\+?\)\s*", "")
+        Catch ex As Exception
+            Return ""
+        End Try
+    End Function
+
+    ' Could a page be showing this in the bar? A page's address never has a space in it.
+    Friend Function LooksLikeAddress(ByVal text As String) As Boolean
+        If text Is Nothing Then Return False
+        Return text.Contains("://") OrElse LooksLikeLocalPath(text) OrElse Regex.IsMatch(text, "^\S*[\w\]][.:]\w\S*$")
+    End Function
+
+    ' "direct/inbox" after a site's home is another page of it. "kk" or "what?" is typing.
+    Friend Function ExtendsAddress(ByVal suffix As String) As Boolean
+        Return Regex.IsMatch(suffix, "^\S*[/?#=]\w\S*$")
     End Function
 
     ' F14/F34: recheck the foreground and its process after any slow UIA work.
