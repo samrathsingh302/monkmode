@@ -69,15 +69,8 @@ Public Class Form1
     Private WithEvents urlWatchTimer As New Timer()
     Private iniProcessList As String = ""
 
-    ' v1.1 S7 URL-watch state. urlLastActionTick is the Environment.TickCount64 of the
-    ' last redirect ATTEMPT (P60's 5s cooldown is measured off it - attempt, not success,
-    ' so a browser that keeps refusing the SetValue is retried once per cooldown rather
-    ' than once per beat). urlWatchPassStartedTick is the re-entrancy latch: 0 = idle,
-    ' otherwise the TickCount64 at which the pass in flight STARTED, so at most one pass
-    ' runs at a time AND a pass that hangs can be timed out (F33). Both are touched from
-    ' a pool thread, hence Interlocked throughout.
-    Private urlLastActionTick As Long = 0
-    Private urlWatchPassStartedTick As Long = 0
+    Friend Const UrlWatchIntervalMs As Integer = 2000
+    Private ReadOnly watcher As New UrlWatcher(AddressOf BindStamp)
 
     ' v1.1 S7d (P50/P51): the loopback block page. The server object exists for the
     ' life of the notifier but binds NOTHING until a block is actually held, and its
@@ -140,7 +133,7 @@ Public Class Form1
         pollTimer.Interval = 5000
         appKillTimer.Interval = 2000
         closeTimer.Interval = 6000
-        urlWatchTimer.Interval = 2000        ' P62
+        urlWatchTimer.Interval = UrlWatchIntervalMs        ' P62
     End Sub
 
     Private Sub Form1_Load(ByVal sender As Object, ByVal e As EventArgs) Handles MyBase.Load
@@ -736,72 +729,43 @@ Public Class Form1
     ' So the latch now stores WHEN the pass started, and a beat past UrlWatch.WatchPassStaleMs
     ' takes the latch over and starts a new pass. The hung thread is NOT aborted (there is no
     ' safe way to abort a thread inside a cross-process UIA call) - it is simply no longer able
-    ' to keep the watcher shut. Because it may still be alive, the release is a COMPARE-AND-SWAP
-    ' on the pass's OWN start tick: a taken-over pass that finally returns finds a different
-    ' mark, clears nothing, and so cannot open the gate underneath the pass that replaced it.
+    ' to keep the watcher shut. A late return can only release its OWN start tick.
     Private Sub urlWatchTimer_Tick(ByVal sender As Object, ByVal e As EventArgs) Handles urlWatchTimer.Tick
-        Dim startedAt As Long = System.Threading.Interlocked.Read(urlWatchPassStartedTick)
-        Dim myStart As Long = Environment.TickCount64
-        If Not UrlWatch.ShouldStartWatchPass(startedAt, myStart, UrlWatch.WatchPassStaleMs) Then Return
-        ' 0 is the idle marker, so a genuine tick of 0 must not be stored as a start mark.
-        If myStart <= 0 Then myStart = 1
-        ' Claim the latch against the value we judged: only one beat can win, and a beat that
-        ' loses simply waits for the next one.
-        If System.Threading.Interlocked.CompareExchange(urlWatchPassStartedTick, myStart, startedAt) <> startedAt Then Return
+        Dim myStart As Long = Math.Max(1L, Environment.TickCount64)
+        If Not watcher.TryStart(myStart) Then Return
         Try
             System.Threading.ThreadPool.QueueUserWorkItem(
                 Sub()
                     Try
-                        RunUrlWatchPass()
+                        RunUrlWatchPass(myStart)
                     Catch ex As Exception
                     Finally
-                        System.Threading.Interlocked.CompareExchange(urlWatchPassStartedTick, 0, myStart)
+                        watcher.Release(myStart)
                     End Try
                 End Sub)
         Catch ex As Exception
-            ' The queue itself refused (pool exhaustion). Re-open the latch and wait for
-            ' the next beat; never let this reach the timer.
-            System.Threading.Interlocked.CompareExchange(urlWatchPassStartedTick, 0, myStart)
+            ' The queue itself refused. Re-open the latch and wait for the next beat.
+            watcher.Release(myStart)
         End Try
     End Sub
 
-    ' One watch pass, on a pool thread. Fail-soft end to end: every step's failure value is
-    ' "do nothing this beat", and the block is untouched either way (the watcher is a nudge
-    ' on top of the hosts block, never enforcement).
-    '
-    ' Order matters for cost, not for correctness: the foreground process is a cheap
-    ' user32 read, so a machine where the user is not in a browser never opens the config at
-    ' all, and neither the disk nor UIAutomation is touched.
-    Private Sub RunUrlWatchPass()
-        ' Read once, then hand the SAME name to WatchStep, whose UrlWatch.TickDecide re-applies the P54 gate
-        ' itself, so the decision function is complete on its own and this early exit is
-        ' purely the cost saving it looks like.
+    ' A nudge only. A failed read costs this beat. No UIA outside a watched browser.
+    Private Sub RunUrlWatchPass(ByVal myStart As Long)
         Dim procName As String = UrlWatch.ForegroundProcessNameSafe()
-        If Not UrlWatch.IsWatchedBrowser(procName) Then Return
-        ' The armed slots, re-read from disk each pass (the CLI is their only writer, and a
-        ' slot armed after this notifier launched must be watched within one beat). An
-        ' unreadable config means no redirect, never a redirect against a stale set.
-        Dim ini As New IniFile
-        Try
-            ini.Load(IniPath())
-        Catch ex As Exception
-            Return
-        End Try
-        Dim outcome As WatchOutcome = WatchStep(ini, procName, Environment.TickCount64, DateTime.UtcNow,
-                                                TimeZoneInfo.Local, Application.StartupPath,
-                                                AddressOf UrlWatch.ReadForegroundUrlSafe,
-                                                AddressOf UrlWatch.PerformRedirect)
-        If Not outcome.Performed Then Return
-        RecordRedirect(outcome.CreditTarget)
-        ' Batch 15/12 fix B: the toast is handed to the UI thread (the balloon fallback
-        ' touches the tray icon). A form with no handle yet throws here; swallowed.
-        If outcome.Toast <> "" Then
-            Try
-                Me.BeginInvoke(New Action(Of String)(AddressOf ShowToast), outcome.Toast)
-            Catch ex As Exception
-            End Try
-        End If
+        Dim outcome As WatchOutcome = watcher.WatchStep(myStart, AddressOf ReadWatchConfig, procName, Environment.TickCount64,
+                                                        DateTime.UtcNow, TimeZoneInfo.Local, Application.StartupPath,
+                                                        AddressOf UrlWatch.LiveAddressBar)
+        ' The balloon fallback touches the tray icon, so hand it to the UI thread.
+        outcome.Deliver(AddressOf RecordRedirect,
+                        Sub(line) Me.BeginInvoke(New Action(Of String)(AddressOf ShowToast), line))
     End Sub
+
+    Private Function ReadWatchConfig() As IniFile
+        Dim ini As New IniFile
+        ini.Load(IniPath())
+        ' Load also returns normally for a missing or inaccessible file.
+        Return If(ini.Sections.Count = 0, Nothing, ini)
+    End Function
 
     ' What one watch step did: Performed only when a redirect actually happened; Toast is
     ' the line to show for a --sites hit whose host was not latched, else "". CreditTarget is
@@ -811,90 +775,357 @@ Public Class Form1
         Public Target As String = ""
         Public CreditTarget As String = ""
         Public Toast As String = ""
+        Private delivered As Integer
+
+        Friend Sub Deliver(ByVal credit As Action(Of String), ByVal notify As Action(Of String))
+            If Not Performed OrElse System.Threading.Interlocked.Exchange(delivered, 1) <> 0 Then Return
+            Try
+                credit(CreditTarget)
+            Catch ex As Exception
+            End Try
+            Try
+                If Toast <> "" Then notify(Toast)
+            Catch ex As Exception
+            End Try
+        End Sub
     End Class
 
-    ' Batch 15/12 fix B: per-host toast latch for the --sites block page.
-    Private ReadOnly siteToastLatch As New UrlWatch.HostLatch(UrlWatch.SiteToastLatchMs)
-
-    ' One watch step over a loaded config: decide (UrlWatch.TickDecide), build the target,
-    ' stamp the shared P60 cooldown, redirect, and pick the toast. The reader and the
-    ' redirector are parameters (production: UrlWatch.ReadForegroundUrlSafe and
-    ' UrlWatch.PerformRedirect) so the tests drive the real step with no global hook.
-    ' A --urls hit keeps its exact target, unless that target is itself a hit: then it goes to
-    ' the static page beside the exe when there is one. A --sites hit goes to that page, and
-    ' not at all when it is missing. Never throws; failure = nothing done.
+    ' The original string-only seam supplies the whole redirect as one step.
     Friend Function WatchStep(ByVal ini As IniFile, ByVal procName As String, ByVal nowTick As Long,
                               ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo, ByVal exeFolder As String,
                               ByVal readUrl As UrlWatch.ForegroundUrlReader,
                               ByVal redirect As Func(Of String, Boolean)) As WatchOutcome
-        Dim outcome As New WatchOutcome
+        Dim myStart As Long = Math.Max(1L, nowTick)
+        If redirect Is Nothing OrElse Not watcher.TryStart(myStart) Then Return New WatchOutcome
         Try
-            Dim hit As UrlWatch.WatchHit = UrlWatch.TickDecide(procName, RawSlotUrlPatterns(ini), RawSiteSlots(ini),
-                                                               HighWaterMark(ini),
-                                                               System.Threading.Interlocked.Read(urlLastActionTick),
-                                                               nowTick, readUrl)
-            Dim target As String = ""
-            Dim line As String = ""
-            If hit.Kind = UrlWatch.WatchHitKind.Url Then
-                If UrlWatch.IsBlockPageAddress(hit.Address, exeFolder) Then Return outcome
-                target = hit.Target
-                If hit.FixedPoint Then
-                    Dim page As String = UrlHitPage(ini, hit, nowUtc, zone, exeFolder)
-                    If page <> "" Then target = page
-                End If
-            ElseIf hit.Kind = UrlWatch.WatchHitKind.Site Then
-                If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return outcome
-                line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowUtc, zone)
-                target = UrlWatch.BlockPageTarget(exeFolder, hit.Host,
-                                                  Notifications.SiteUntilText(hit.Remaining, nowUtc, zone),
-                                                  Notifications.SiteRemainingText(hit.Remaining))
-            End If
-            If target = "" OrElse redirect Is Nothing Then Return outcome
-            ' Stamped BEFORE the attempt: the cooldown bounds ATTEMPTS, so a browser that keeps
-            ' refusing the SetValue is retried once per 5s, not on every 2s beat.
-            '
-            ' F33 note: since a hung pass can now be taken over, a very late pass may stamp an OLD
-            ' tick over a newer one. The consequence is one extra nudge sooner than the cooldown
-            ' asked for - the widening direction, and bounded by the 5s cooldown either way. The
-            ' redirect it would then attempt is separately refused unless the foreground window is
-            ' still the exact window that pass read from (UrlWatch.MayRedirectToWindow).
-            System.Threading.Interlocked.Exchange(urlLastActionTick, nowTick)
-            If Not redirect(target) Then Return outcome
-            outcome.Performed = True
-            outcome.Target = target
-            outcome.CreditTarget = If(hit.Kind = UrlWatch.WatchHitKind.Url, hit.Target, target)
-            If hit.Kind = UrlWatch.WatchHitKind.Site AndAlso siteToastLatch.TryTake(hit.Host, nowTick) Then outcome.Toast = line
-        Catch ex As Exception
+            Return watcher.WatchStep(myStart, Function() ini, procName, nowTick, nowUtc, zone, exeFolder,
+                                     Function() New UrlWatch.AddressBar(IntPtr.Zero) With {.ReadValue = readUrl}, redirect)
+        Finally
+            watcher.Release(myStart)
         End Try
-        Return outcome
     End Function
 
-    ' The block page for a --urls hit whose own target is a hit, or "" when there is no page to
-    ' show (the caller then keeps that target: never no action). Never throws.
-    Private Function UrlHitPage(ByVal ini As IniFile, ByVal hit As UrlWatch.WatchHit, ByVal nowUtc As DateTime,
-                                ByVal zone As TimeZoneInfo, ByVal exeFolder As String) As String
+    Friend Function RawSiteSlots(ByVal ini As IniFile) As List(Of UrlWatch.SiteSlot)
         Try
-            If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return ""
-            Dim remaining As TimeSpan? = UrlWatch.UrlRemainingFor(hit.Target, RawUrlSlots(ini), HighWaterMark(ini))
-            Return UrlWatch.BlockPageTarget(exeFolder, hit.Host, Notifications.SiteUntilText(remaining, nowUtc, zone),
-                                            Notifications.SiteRemainingText(remaining))
+            Return RawSiteSlots(ini, AddressOf BindStamp)
         Catch ex As Exception
-            Return ""
+            Return New List(Of UrlWatch.SiteSlot)
         End Try
     End Function
+
+    Friend Class UrlWatcher
+        Private Class Redirect
+            Public Window As IntPtr
+            Public Writer As Long
+            Public Target As String
+            Public CreditTarget As String
+            Public Pattern As String = ""
+            Public Site As String = ""
+            Public Line As String = ""
+
+            Public Function IsTarget(ByVal text As String) As Boolean
+                Return String.Equals(text, Target, StringComparison.Ordinal)
+            End Function
+        End Class
+
+        ' One complete config read. A failed read or stamp scan must not look
+        ' like a successful read with a rule missing.
+        Private Class Rules
+            Public ReadOnly Mark As String
+            Public ReadOnly Patterns As List(Of String)
+            Public ReadOnly Sites As List(Of UrlWatch.SiteSlot)
+            Public ReadOnly Urls As List(Of UrlWatch.SiteSlot)
+
+            Public Sub New(ByVal ini As IniFile, ByVal readStamp As Func(Of String, String))
+                Mark = readStamp(ini.GetKeyValue("Time", "HighWater"))
+                Patterns = RawSlotUrlPatterns(ini)
+                Sites = RawSiteSlots(ini, readStamp)
+                Urls = RawUrlSlots(ini, readStamp)
+            End Sub
+
+            Public Function IsLive(ByVal plan As Redirect) As Boolean
+                If plan.Site <> "" Then Return UrlWatch.SiteCoverageFor(plan.Site, Sites, Mark).Covered
+                Return UrlWatch.PatternStillLive(plan.Pattern, Urls, Mark)
+            End Function
+        End Class
+
+        Private ReadOnly decodeStamp As Func(Of String, String)
+        Private ReadOnly siteToastLatch As New UrlWatch.HostLatch(UrlWatch.SiteToastLatchMs)
+        Private ReadOnly gate As New Object()
+        Private startedAt As Long
+        Private lastActionTick As Long
+        ' One edit per window. A closed browser may never be seen again.
+        Private Const MaxPending As Integer = 16
+        Private ReadOnly pending As New List(Of Redirect)(MaxPending + 1)
+
+        Friend Sub New(ByVal readStamp As Func(Of String, String))
+            decodeStamp = readStamp
+        End Sub
+
+        ' F33: compare and change the owner and its state under the same short lock.
+        ' No UIA, disk access or waits under this lock.
+        Friend Function TryStart(ByVal myStart As Long) As Boolean
+            SyncLock gate
+                If Not UrlWatch.ShouldStartWatchPass(startedAt, myStart, UrlWatch.WatchPassStaleMs) Then Return False
+                ChangeOwner(myStart)
+                Return True
+            End SyncLock
+        End Function
+
+        Friend Sub Release(ByVal myStart As Long)
+            SyncLock gate
+                If startedAt = myStart Then ChangeOwner(0)
+            End SyncLock
+        End Sub
+
+        ' Leave room for the current write until release or takeover. A successful
+        ' redirect or a rejected write should never evict another window's edit.
+        Private Sub ChangeOwner(ByVal nextStart As Long)
+            If pending.Count > MaxPending Then pending.RemoveAt(0)
+            startedAt = nextStart
+        End Sub
+
+        Private Function OwnsPass(ByVal myStart As Long) As Boolean
+            SyncLock gate
+                Return startedAt = myStart
+            End SyncLock
+        End Function
+
+        Friend Function WatchStep(ByVal myStart As Long, ByVal readConfig As Func(Of IniFile), ByVal procName As String,
+                                  ByVal nowTick As Long, ByVal nowUtc As DateTime, ByVal zone As TimeZoneInfo,
+                                  ByVal exeFolder As String, ByVal readBar As Func(Of UrlWatch.AddressBar),
+                                  Optional ByVal perform As Func(Of String, Boolean) = Nothing) As WatchOutcome
+            Dim outcome As New WatchOutcome
+            Try
+                Dim watched As Boolean = UrlWatch.IsWatchedBrowser(procName)
+                Dim last As Long
+                Dim edits As Redirect()
+                SyncLock gate
+                    If startedAt <> myStart Then Return outcome
+                    last = lastActionTick
+                    edits = pending.ToArray()
+                End SyncLock
+                If Not watched AndAlso edits.Length = 0 Then Return outcome
+                Dim rulesNow = ReadRules(myStart, readConfig)
+                If rulesNow Is Nothing OrElse Not watched Then Return outcome
+
+                Dim bar As UrlWatch.AddressBar = Nothing
+                Dim plan As Redirect = Nothing
+                Dim address As String = Nothing
+                Dim current As Func(Of Boolean) = Function() OwnsPass(myStart)
+                Dim havePending As Boolean
+                SyncLock gate
+                    If startedAt <> myStart Then Return outcome
+                    havePending = pending.Count > 0
+                End SyncLock
+                If havePending Then
+                    bar = readBar()
+                    If bar Is Nothing Then Return outcome
+                    SyncLock gate
+                        If startedAt <> myStart Then Return outcome
+                        plan = pending.Find(Function(p) p.Window = bar.Window)
+                    End SyncLock
+                End If
+
+                If plan IsNot Nothing Then
+                    ' An edit seen during cooldown also cancels. Blur alone says nothing.
+                    address = ReadEdit(myStart, plan, bar, current)
+                    If address Is Nothing Then Return outcome
+                    If plan.IsTarget(address) Then
+                        If Not UrlWatch.ShouldActOnHit(last, nowTick, UrlWatch.RedirectCooldownMs) Then Return outcome
+                        ' Either side can change during a slow read of the other.
+                        rulesNow = ReadRules(myStart, readConfig, plan)
+                        If rulesNow Is Nothing Then Return outcome
+                        address = ReadEdit(myStart, plan, bar, current)
+                        If address Is Nothing Then Return outcome
+                    End If
+                    If Not plan.IsTarget(address) Then plan = Nothing
+                End If
+
+                Dim retry As Boolean = plan IsNot Nothing
+                If Not retry Then
+                    ' A different address gets the usual decision on this very beat.
+                    Dim hit = UrlWatch.TickDecide(procName, rulesNow.Patterns, rulesNow.Sites, rulesNow.Mark, last, nowTick,
+                        Function()
+                            If address IsNot Nothing Then Return address
+                            If bar Is Nothing Then bar = readBar()
+                            If bar Is Nothing Then Return ""
+                            address = bar.ReadValue()
+                            Return address
+                        End Function)
+                    If hit.Kind = UrlWatch.WatchHitKind.None Then Return outcome
+                    ' With no block page the fallback can be a hit in the raw URL
+                    ' union. Don't turn the edit just retired into a fresh hit.
+                    If Array.Exists(edits, Function(p) p.Window = bar.Window AndAlso p.IsTarget(address)) Then Return outcome
+                    plan = PlanForHit(rulesNow, hit, nowUtc, zone, exeFolder)
+                    If plan Is Nothing Then Return outcome
+                    plan.Window = bar.Window
+                End If
+
+                ' P60 bounds attempts, including focus refusals and missed keys.
+                SyncLock gate
+                    If startedAt <> myStart Then Return outcome
+                    lastActionTick = nowTick
+                End SyncLock
+                If perform IsNot Nothing Then
+                    If Not perform(plan.Target) Then Return outcome
+                Else
+                    If Not UrlWatch.CanAct(bar, current) Then Return outcome
+                    Dim seen As Boolean
+                    UrlWatch.PerformRedirectSteps(bar.TakeFocus,
+                        Sub() WriteTarget(myStart, plan, bar, retry, address),
+                        Sub() seen = Submit(myStart, plan, bar, readConfig, rulesNow, current),
+                        Function() (Not retry OrElse plan.IsTarget(ReadEdit(myStart, plan, bar, current))) AndAlso
+                                   bar.HasFocus() AndAlso UrlWatch.CanAct(bar, current))
+                    If Not seen Then Return outcome
+                End If
+
+                SyncLock gate
+                    If startedAt <> myStart Then Return outcome
+                    pending.Remove(plan)
+                    outcome.Performed = True
+                    outcome.Target = plan.Target
+                    outcome.CreditTarget = plan.CreditTarget
+                    If plan.Site <> "" AndAlso siteToastLatch.TryTake(plan.Site, nowTick) Then outcome.Toast = plan.Line
+                End SyncLock
+            Catch ex As Exception
+                ' No action on a failed read. Never consume an edit just for inspecting it.
+            End Try
+            Return outcome
+        End Function
+
+        Private Sub Forget(ByVal myStart As Long, ByVal plan As Redirect)
+            SyncLock gate
+                If startedAt = myStart Then pending.Remove(plan)
+            End SyncLock
+        End Sub
+
+        ' Only a trustworthy read of this foreground bar can disown a previous
+        ' edit. Never use this to cancel a write during its own submission checks.
+        Private Function ReadEdit(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                  ByVal current As Func(Of Boolean)) As String
+            Dim value = bar.ReadValue()
+            If String.IsNullOrEmpty(value) OrElse Not UrlWatch.CanAct(bar, current) Then Return Nothing
+            If Not plan.IsTarget(value) Then Forget(myStart, plan)
+            Return value
+        End Function
+
+        Private Function ReadRules(ByVal myStart As Long, ByVal readConfig As Func(Of IniFile),
+                                   Optional ByVal plan As Redirect = Nothing, Optional ByVal before As Rules = Nothing) As Rules
+            Dim edits As Redirect()
+            SyncLock gate
+                If startedAt <> myStart Then Return Nothing
+                edits = pending.ToArray()
+            End SyncLock
+            Dim ini = readConfig()
+            If ini Is Nothing Then Return Nothing
+            Dim snapshot As New Rules(ini, decodeStamp)
+            ' Every complete read can retire a rule, even for a window in the background.
+            For Each edit In edits
+                If edit IsNot plan AndAlso Not snapshot.IsLive(edit) Then Forget(myStart, edit)
+            Next
+            If plan IsNot Nothing AndAlso Not snapshot.IsLive(plan) Then
+                ' A fresh --urls hit uses the raw union even without a live deadline.
+                ' A retry always needed a live rule on the previous read.
+                If before Is Nothing OrElse before.IsLive(plan) OrElse Not snapshot.Patterns.Exists(
+                    Function(p) String.Equals(p, plan.Pattern, StringComparison.OrdinalIgnoreCase)) Then
+                    Forget(myStart, plan)
+                    Return Nothing
+                End If
+            End If
+            Return snapshot
+        End Function
+
+        ' SetValue can change the bar and then stall inside the provider. Publish the
+        ' edit at the call so a takeover can recognize it. A refused first write
+        ' leaves no retry unless the provider actually put our text in the bar.
+        Private Sub WriteTarget(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                ByVal retry As Boolean, ByVal before As String)
+            SyncLock gate
+                If startedAt <> myStart OrElse (retry AndAlso Not pending.Contains(plan)) Then Return
+                plan.Writer = myStart
+                If Not retry Then pending.Add(plan)
+            End SyncLock
+            Try
+                bar.SetValue(plan.Target)
+            Catch ex As Exception
+                If Not retry Then
+                    Dim wrote As Boolean
+                    Try
+                        wrote = Not plan.IsTarget(before) AndAlso plan.IsTarget(bar.ReadValue())
+                    Finally
+                        ' A stalled first call may fail after takeover. Undo only
+                        ' its own reservation, never a subsequent write.
+                        SyncLock gate
+                            If Not wrote AndAlso plan.Writer = myStart Then pending.Remove(plan)
+                        End SyncLock
+                    End Try
+                End If
+                Throw
+            End Try
+        End Sub
+
+        Private Function Submit(ByVal myStart As Long, ByVal plan As Redirect, ByVal bar As UrlWatch.AddressBar,
+                                ByVal readConfig As Func(Of IniFile), ByVal before As Rules,
+                                ByVal current As Func(Of Boolean)) As Boolean
+            If ReadRules(myStart, readConfig, plan, before) Is Nothing Then Return False
+            If Not plan.IsTarget(bar.ReadValue()) OrElse Not bar.HasFocus() OrElse Not UrlWatch.CanAct(bar, current) Then Return False
+
+            ' Only the non-blocking, window-directed posts share the takeover lock.
+            SyncLock gate
+                If startedAt <> myStart OrElse plan.Writer <> myStart Then Return False
+                If Not UrlWatch.PressEnter(bar.Window, bar.Post) Then Return False
+            End SyncLock
+            Return UrlWatch.SawSubmission(bar, current)
+        End Function
+
+        ' Save the exact edit and its attribution, never the UIA element or original address.
+        Private Shared Function PlanForHit(ByVal snapshot As Rules, ByVal hit As UrlWatch.WatchHit, ByVal nowUtc As DateTime,
+                                           ByVal zone As TimeZoneInfo, ByVal exeFolder As String) As Redirect
+            If hit.Kind = UrlWatch.WatchHitKind.Url Then
+                If UrlWatch.IsBlockPageAddress(hit.Address, exeFolder) Then Return Nothing
+                Dim target As String = hit.Target
+                If hit.FixedPoint Then
+                    Dim page As String = UrlHitPage(snapshot, hit, nowUtc, zone, exeFolder)
+                    If page <> "" Then target = page
+                End If
+                Return New Redirect With {.Target = target, .CreditTarget = hit.Target, .Pattern = hit.Pattern}
+            End If
+
+            If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return Nothing
+            Dim address As String = UrlWatch.BlockPageTarget(exeFolder, hit.Host,
+                Notifications.SiteUntilText(hit.Remaining, nowUtc, zone), Notifications.SiteRemainingText(hit.Remaining))
+            If address = "" Then Return Nothing
+            Return New Redirect With {.Target = address, .CreditTarget = address, .Site = hit.Host,
+                .Line = Notifications.SiteBlockedMessage(hit.Host, hit.Remaining, nowUtc, zone)}
+        End Function
+
+        ' A fixed point gets the block page when available, else its original URL target.
+        Private Shared Function UrlHitPage(ByVal snapshot As Rules, ByVal hit As UrlWatch.WatchHit, ByVal nowUtc As DateTime,
+                                           ByVal zone As TimeZoneInfo, ByVal exeFolder As String) As String
+            Try
+                If Not File.Exists(Path.Combine(exeFolder, UrlWatch.BlockPageFileName)) Then Return ""
+                Dim remaining As TimeSpan? = UrlWatch.UrlRemainingFor(hit.Target, snapshot.Urls, snapshot.Mark)
+                Return UrlWatch.BlockPageTarget(exeFolder, hit.Host, Notifications.SiteUntilText(remaining, nowUtc, zone),
+                                                Notifications.SiteRemainingText(remaining))
+            Catch ex As Exception
+                Return ""
+            End Try
+        End Function
+    End Class
 
     ' RawSiteSlots' twin for --urls: every slot that carries a URL pattern, its patterns in
     ' Sites, with the same three stamps. READ-ONLY; the caller wraps.
-    Private Function RawUrlSlots(ByVal ini As IniFile) As List(Of UrlWatch.SiteSlot)
+    Private Shared Function RawUrlSlots(ByVal ini As IniFile, ByVal readStamp As Func(Of String, String)) As List(Of UrlWatch.SiteSlot)
         Dim rows As New List(Of UrlWatch.SiteSlot)
         For pos As Integer = 1 To ConfigIntegrity.MaxSlots
             Dim sec As String = "Slot" & pos.ToString(CultureInfo.InvariantCulture)
             Dim row As New UrlWatch.SiteSlot
             row.Sites.AddRange(If(ini.GetKeyValue(sec, "UrlPatterns"), "").Split("|"c))
             If Not UrlWatch.HasAnyPattern(row.Sites) Then Continue For
-            row.UntilText = BindStamp(ini.GetKeyValue(sec, "Until"))
-            row.StartAtText = BindStamp(ini.GetKeyValue(sec, "StartAt"))
-            row.WindowUntilText = BindStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
+            row.UntilText = readStamp(ini.GetKeyValue(sec, "Until"))
+            row.StartAtText = readStamp(ini.GetKeyValue(sec, "StartAt"))
+            row.WindowUntilText = readStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
             rows.Add(row)
         Next
         Return rows
@@ -904,27 +1135,24 @@ Public Class Form1
     ' "sites="), with its three stamps decrypted through BindStamp ("" absent, anything
     ' undecryptable becomes an unmeasurable stamp, which reads as "blocked, no time").
     ' Bound by MaxSlots, not the stored SlotCount, like every other notifier scan.
-    ' READ-ONLY; never throws (a scan that dies keeps what it had).
-    Friend Function RawSiteSlots(ByVal ini As IniFile) As List(Of UrlWatch.SiteSlot)
+    ' Let the watcher skip an incomplete scan. Missing rows cannot prove expiry.
+    Private Shared Function RawSiteSlots(ByVal ini As IniFile, ByVal readStamp As Func(Of String, String)) As List(Of UrlWatch.SiteSlot)
         Dim rows As New List(Of UrlWatch.SiteSlot)
         If ini Is Nothing Then Return rows
-        Try
-            For pos As Integer = 1 To ConfigIntegrity.MaxSlots
-                Dim sec As String = "Slot" & pos.ToString(CultureInfo.InvariantCulture)
-                Dim row As New UrlWatch.SiteSlot
-                For Each tok As String In If(ini.GetKeyValue(sec, "Sites"), "").Split(";"c)
-                    Dim t As String = tok.Trim()
-                    If t <> "" Then row.Sites.Add(t)
-                Next
-                row.WindowSites.AddRange(ParseSchedule(ini.GetKeyValue(sec, "ScheduleSpec")).Sites)
-                If row.Sites.Count = 0 AndAlso row.WindowSites.Count = 0 Then Continue For
-                row.UntilText = BindStamp(ini.GetKeyValue(sec, "Until"))
-                row.StartAtText = BindStamp(ini.GetKeyValue(sec, "StartAt"))
-                row.WindowUntilText = BindStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
-                rows.Add(row)
+        For pos As Integer = 1 To ConfigIntegrity.MaxSlots
+            Dim sec As String = "Slot" & pos.ToString(CultureInfo.InvariantCulture)
+            Dim row As New UrlWatch.SiteSlot
+            For Each tok As String In If(ini.GetKeyValue(sec, "Sites"), "").Split(";"c)
+                Dim t As String = tok.Trim()
+                If t <> "" Then row.Sites.Add(t)
             Next
-        Catch ex As Exception
-        End Try
+            row.WindowSites.AddRange(ParseSchedule(ini.GetKeyValue(sec, "ScheduleSpec")).Sites)
+            If row.Sites.Count = 0 AndAlso row.WindowSites.Count = 0 Then Continue For
+            row.UntilText = readStamp(ini.GetKeyValue(sec, "Until"))
+            row.StartAtText = readStamp(ini.GetKeyValue(sec, "StartAt"))
+            row.WindowUntilText = readStamp(ini.GetKeyValue(sec, "ScheduleActiveUntil"))
+            rows.Add(row)
+        Next
         Return rows
     End Function
 
@@ -932,7 +1160,7 @@ Public Class Form1
     ' notifier alone writes (%ProgramData%\MonkMode\stats-notify.ini). Reached at most
     ' once per P60 cooldown - i.e. once per 5s in the worst case - and ONLY after a
     ' redirect actually happened, so re-opening the config here costs nothing on the
-    ' hot path and the watch pass above keeps its single ini read.
+    ' hot path.
     '
     ' Best-effort end to end: the whole body is wrapped, StatsSidecar's own entry
     ' points are total, and the failure value is "no counter this time". A counter may

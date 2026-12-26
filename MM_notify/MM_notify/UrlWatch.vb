@@ -277,6 +277,13 @@ Friend Module UrlWatch
     '    For a Boolean the order is immaterial (it is an OR either way); it is
     '    pinned so that the reported pattern is stable.
     Friend Function MatchedPatternFor(ByVal url As String, ByVal patterns As IEnumerable(Of String)) As String
+        Return MatchedPatternFor(url, patterns, Nothing)
+    End Function
+
+    ' Keep the raw rule too: "host" and "host/" normalise alike but block different pages.
+    Private Function MatchedPatternFor(ByVal url As String, ByVal patterns As IEnumerable(Of String),
+                                       ByRef matched As String) As String
+        matched = ""
         If patterns Is Nothing Then Return ""
         Dim u As String = NormalizeUrlForMatch(url)
         If u.Length = 0 Then Return ""
@@ -285,7 +292,10 @@ Friend Module UrlWatch
         For Each p As String In patterns
             If IsExactHomeToken(p) Then
                 Dim n As String = NormalizeUrlForMatch(p)
-                If n.Length > 0 AndAlso String.Equals(u, n, StringComparison.OrdinalIgnoreCase) Then Return n
+                If n.Length > 0 AndAlso String.Equals(u, n, StringComparison.OrdinalIgnoreCase) Then
+                    matched = p.Trim()
+                    Return n
+                End If
             End If
         Next
 
@@ -293,7 +303,10 @@ Friend Module UrlWatch
         For Each p As String In patterns
             If Not IsExactHomeToken(p) Then
                 Dim n As String = NormalizeUrlForMatch(p)
-                If n.Length > 0 AndAlso u.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0 Then Return n
+                If n.Length > 0 AndAlso u.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0 Then
+                    matched = p.Trim()
+                    Return n
+                End If
             End If
         Next
 
@@ -369,7 +382,12 @@ Friend Module UrlWatch
     End Function
 
     Friend Function RedirectTargetFor(ByVal url As String, ByVal patterns As IEnumerable(Of String)) As String
-        If MatchedPatternFor(url, patterns).Length = 0 Then Return ""
+        Return RedirectTargetFor(url, patterns, Nothing)
+    End Function
+
+    Private Function RedirectTargetFor(ByVal url As String, ByVal patterns As IEnumerable(Of String),
+                                       ByRef matched As String) As String
+        If MatchedPatternFor(url, patterns, matched).Length = 0 Then Return ""
         Dim host As String = HostOfNormalized(NormalizeUrlForMatch(url))
         If host.Length = 0 Then Return ""
         ' F13: a hit whose host is not a plausible host is a hit on free text, not
@@ -429,9 +447,8 @@ Friend Module UrlWatch
     '    THE HUNG PASS IS NOT KILLED - there is no safe way to abort a thread
     '    blocked in a cross-process UIA call, and Thread.Abort is gone from .NET
     '    anyway. It is simply no longer able to keep newer passes out; if it ever
-    '    returns it must not clear a newer pass's mark, which is why the caller
-    '    releases the latch by compare-and-swap on its OWN start tick rather than
-    '    by an unconditional store (Form1.urlWatchTimer_Tick).
+    '    returns it must not clear a newer pass's mark, so the caller compares its
+    '    OWN start tick under the latch lock before clearing it (Form1.UrlWatcher).
     Friend Function ShouldStartWatchPass(ByVal inFlightSinceTick As Long,
                                          ByVal nowTick As Long,
                                          ByVal staleAfterMs As Long) As Boolean
@@ -607,18 +624,34 @@ Friend Module UrlWatch
     ' P61 - the seam
     ' ------------------------------------------------------------------
 
-    '    The three hooks are Nothing in production and the live UIA implementations
-    '    run; a test assigns them and NO UIAutomation type is ever loaded in a test
-    '    run (the same RenameHookForTests/SetAttrHookForTests pattern the service
-    '    uses for its hosts rename and read-only attribute).
+    ' The original hooks let tests supply a whole read or redirect. The live pass
+    ' uses the per-window steps below, also testable without loading UIAutomation.
     Friend Delegate Function ForegroundUrlReader() As String
     Friend Delegate Function ForegroundProcessNameReader() As String
     Friend Delegate Sub RedirectPerformer(ByVal target As String)
 
-    '    One step of the live redirect (focus / type / Enter). Not a hook - the
-    '    steps are supplied by LivePerformRedirect - but it is what lets the step
-    '    ORDER and the focus-refusal rule be tested with no browser present.
+    '    One step of the live redirect (focus / type / Enter).
     Friend Delegate Sub RedirectStep()
+    Friend Delegate Function PostWindowMessage(ByVal h As IntPtr, ByVal message As UInteger,
+                                               ByVal key As UIntPtr, ByVal data As UIntPtr) As Boolean
+
+    ' One read, one window. Never share a UIA element between passes (F33).
+    Friend Class AddressBar
+        Public ReadOnly Window As IntPtr
+        Public ReadValue As ForegroundUrlReader
+        Public TakeFocus As RedirectStep
+        Public SetValue As Action(Of String)
+        Public HasFocus As Func(Of Boolean)
+        Public Foreground As Func(Of IntPtr)
+        Public ProcessName As Func(Of IntPtr, String)
+        Public Post As PostWindowMessage
+        Public Tick As Func(Of Long)
+        Public Pause As Action(Of Integer)
+
+        Public Sub New(ByVal h As IntPtr)
+            Window = h
+        End Sub
+    End Class
 
     Friend UrlReaderHook As ForegroundUrlReader = Nothing
     Friend ProcessNameHook As ForegroundProcessNameReader = Nothing
@@ -642,25 +675,22 @@ Friend Module UrlWatch
         Try
             Dim hook As ForegroundUrlReader = UrlReaderHook
             If hook IsNot Nothing Then Return If(hook(), "")
-            Return LiveReadForegroundUrl()
+            Dim bar As AddressBar = LiveAddressBar()
+            If bar Is Nothing Then Return ""
+            Return If(bar.ReadValue(), "")
         Catch ex As Exception
             Return ""
         End Try
     End Function
 
-    '    Steer the foreground browser to `target`. True only when the redirect was
-    '    actually performed. "" target => False and NOTHING happens (the caller
-    '    gets "" from TickTarget whenever there is no hit, so this is the second
-    '    lock on "no hit, no action"). Never throws.
+    ' Without a window only an injected actor can run.
     Friend Function PerformRedirect(ByVal target As String) As Boolean
         If String.IsNullOrEmpty(target) Then Return False
         Try
             Dim hook As RedirectPerformer = RedirectHook
-            If hook IsNot Nothing Then
-                hook(target)
-                Return True
-            End If
-            Return LivePerformRedirect(target)
+            If hook Is Nothing Then Return False
+            hook(target)
+            Return True
         Catch ex As Exception
             Return False
         End Try
@@ -847,6 +877,18 @@ Friend Module UrlWatch
         End Try
     End Function
 
+    ' Recheck the rule that fired, not the destination or another path on its host.
+    Friend Function PatternStillLive(ByVal pattern As String, ByVal slots As IEnumerable(Of SiteSlot),
+                                     ByVal highWaterText As String) As Boolean
+        Try
+            If String.IsNullOrEmpty(pattern) Then Return False
+            Return FoldSlots(slots, highWaterText, Function(rules) rules.Exists(
+                Function(p) String.Equals(If(p, "").Trim(), pattern, StringComparison.OrdinalIgnoreCase))).Covered
+        Catch ex As Exception
+            Return False
+        End Try
+    End Function
+
     '    Does any live slot carry a site at all? The site half's read gate. Total.
     Friend Function HasLiveSite(ByVal slots As IEnumerable(Of SiteSlot), ByVal highWaterText As String) As Boolean
         Try
@@ -886,7 +928,10 @@ Friend Module UrlWatch
     '    Remembers when each host's toast was last shown, so one host toasts at most once
     '    per span. Thread-safe (the pass runs on a pool thread).
     Friend Class HostLatch
-        Private ReadOnly marks As New Dictionary(Of String, Long)(StringComparer.OrdinalIgnoreCase)
+        ' At most one successful redirect per cooldown can toast. Keep only
+        ' the hosts which can still be inside the five-minute span.
+        Private Const MaxHosts As Integer = CInt(SiteToastLatchMs \ RedirectCooldownMs)
+        Private ReadOnly marks As New List(Of (Host As String, Tick As Long))
         Private ReadOnly gate As New Object()
         Private ReadOnly spanMs As Long
 
@@ -898,9 +943,10 @@ Friend Module UrlWatch
         Public Function TryTake(ByVal host As String, ByVal nowTick As Long) As Boolean
             If String.IsNullOrEmpty(host) Then Return False
             SyncLock gate
-                Dim last As Long
-                If marks.TryGetValue(host, last) AndAlso Not ShouldActOnHit(last, nowTick, spanMs) Then Return False
-                marks(host) = nowTick
+                marks.RemoveAll(Function(m) ShouldActOnHit(m.Tick, nowTick, spanMs))
+                If marks.Count >= MaxHosts OrElse marks.Exists(
+                    Function(m) String.Equals(m.Host, host, StringComparison.OrdinalIgnoreCase)) Then Return False
+                marks.Add((host, nowTick))
                 Return True
             End SyncLock
         End Function
@@ -958,6 +1004,7 @@ Friend Module UrlWatch
         Public Kind As WatchHitKind = WatchHitKind.None
         Public Target As String = ""
         Public Address As String = ""
+        Public Pattern As String = ""
         Public FixedPoint As Boolean = False
         Public Host As String = ""
         Public Remaining As TimeSpan? = Nothing
@@ -986,7 +1033,7 @@ Friend Module UrlWatch
             If url Is Nothing OrElse url.Length = 0 Then Return New WatchHit
             Dim hit As New WatchHit
             If hasPatterns Then
-                Dim t As String = RedirectTargetFor(url, patterns)
+                Dim t As String = RedirectTargetFor(url, patterns, hit.Pattern)
                 If t.Length > 0 Then
                     hit.Kind = WatchHitKind.Url
                     hit.Target = t
@@ -1075,10 +1122,9 @@ Friend Module UrlWatch
     '    test would have silently missed Brave.
     Private Const OmniboxClassNameSuffix As String = "OmniboxViewViews"
 
-    '    VK_RETURN. The redirect is SetValue + Enter: SetValue alone only edits the
-    '    text in the address bar, it does not navigate.
-    Private Const VkReturn As Byte = 13    ' VK_RETURN (0x0D)
-    Private Const KeyEventKeyUp As UInteger = 2UI
+    Private Const WmKeyDown As UInteger = &H100UI
+    Private Const WmKeyUp As UInteger = &H101UI
+    Private ReadOnly VkReturn As New UIntPtr(13UI)
 
     <DllImport("user32.dll")>
     Private Function GetForegroundWindow() As IntPtr
@@ -1088,22 +1134,10 @@ Friend Module UrlWatch
     Private Function GetWindowThreadProcessId(ByVal hWnd As IntPtr, ByRef lpdwProcessId As UInteger) As UInteger
     End Function
 
-    '    keybd_event rather than SendKeys.SendWait: the watch pass runs on a POOL
-    '    thread (Form1), and SendKeys' behaviour off the UI thread depends on which
-    '    of its two implementations is in play. This one is a plain synthesized key
-    '    event to the foreground window, thread-agnostic.
-    <DllImport("user32.dll", EntryPoint:="keybd_event")>
-    Private Sub SendKeyEvent(ByVal bVk As Byte, ByVal bScan As Byte, ByVal dwFlags As UInteger, ByVal dwExtraInfo As UIntPtr)
-    End Sub
-
-    '    F14/F34: the window the CURRENT hit was read from, or Zero for "none".
-    '    Written only by a successful LiveReadForegroundUrl and CONSUMED (swapped
-    '    back to Zero) by LivePerformRedirect, so one read authorises at most one
-    '    redirect, and a redirect can never be authorised by a read that did not
-    '    happen. Touched from a pool thread - and, since F33 lets a stale pass be
-    '    taken over, potentially from two at once - hence Interlocked on every
-    '    access rather than a plain store.
-    Private lastReadWindow As IntPtr = IntPtr.Zero
+    <DllImport("user32.dll", EntryPoint:="PostMessageW", ExactSpelling:=True)>
+    Private Function PostMessage(ByVal h As IntPtr, ByVal message As UInteger,
+                                 ByVal key As UIntPtr, ByVal data As UIntPtr) As Boolean
+    End Function
 
     '    The process name (no ".exe") behind a window handle, "" when the handle is
     '    Zero or the process has already gone. Callers wrap.
@@ -1133,105 +1167,72 @@ Friend Module UrlWatch
     '    POLL, NEVER SUBSCRIBE. Chrome's native UIA provider floods property-change
     '    events on every keystroke (it froze NVDA for seconds); this is called once
     '    per 2s beat from a pool thread and holds no subscription.
-    Private Function LiveReadForegroundUrl() As String
-        ' F14/F34: forget any earlier window FIRST, so a read that fails anywhere
-        ' below cannot leave a stale handle standing as authorisation to redirect.
-        System.Threading.Interlocked.Exchange(lastReadWindow, IntPtr.Zero)
-        Dim h As IntPtr = GetForegroundWindow()
-        If h = IntPtr.Zero Then Return ""
-        Dim root As AutomationElement = AutomationElement.FromHandle(h)
-        If root Is Nothing Then Return ""
-        Dim box As AutomationElement = FindOmnibox(root)
-        If box Is Nothing Then Return ""
-        Dim vp As ValuePattern = TryCast(box.GetCurrentPattern(ValuePattern.Pattern), ValuePattern)
-        If vp Is Nothing Then Return ""
-        Dim value As String = If(vp.Current.Value, "")
-        ' Record the window this URL actually came from - the redirect may only act
-        ' on THIS window (MayRedirectToWindow).
-        If value.Length > 0 Then System.Threading.Interlocked.Exchange(lastReadWindow, h)
-        Return value
+    Friend Function LiveAddressBar() As AddressBar
+        Try
+            Dim h As IntPtr = GetForegroundWindow()
+            If h = IntPtr.Zero OrElse Not IsWatchedBrowser(ProcessNameOfWindow(h)) Then Return Nothing
+            Dim root As AutomationElement = AutomationElement.FromHandle(h)
+            If root Is Nothing Then Return Nothing
+            Dim box As AutomationElement = FindOmnibox(root)
+            If box Is Nothing Then Return Nothing
+            Dim vp As ValuePattern = TryCast(box.GetCurrentPattern(ValuePattern.Pattern), ValuePattern)
+            If vp Is Nothing OrElse vp.Current.IsReadOnly Then Return Nothing
+            Return New AddressBar(h) With {
+                .ReadValue = Function() vp.Current.Value, .TakeFocus = AddressOf box.SetFocus,
+                .SetValue = AddressOf vp.SetValue, .HasFocus = Function() box.Current.HasKeyboardFocus,
+                .Foreground = AddressOf GetForegroundWindow, .ProcessName = AddressOf ProcessNameOfWindow,
+                .Post = AddressOf PostMessage, .Tick = Function() Environment.TickCount64,
+                .Pause = AddressOf System.Threading.Thread.Sleep
+            }
+        Catch ex As Exception
+            Return Nothing
+        End Try
     End Function
 
-    '    SetValue + Enter on the foreground window's address bar. False when there
-    '    is nothing to type into. Focus first: SetValue on an unfocused omnibox is
-    '    accepted but the Enter would go to whatever DOES have focus (usually the
-    '    page), so the navigation would never happen.
-    '
-    '    The foreground window is re-read here rather than carried over from the
-    '    read: the user may have alt-tabbed in between, and typing into a window
-    '    that is no longer in front of them is indefensible. What stops the
-    '    re-resolution being dangerous is MayRedirectToWindow - NOT, as this
-    '    comment used to claim, FindOmnibox's identification, which rests on an
-    '    AutomationId and a ClassName any process may publish about its own
-    '    controls (F34), and which says nothing about whether the window in front
-    '    of us now is the one that was on a blocked URL (F14). So: the foreground
-    '    window must BE the window the hit was read from, and its process must
-    '    still be a watched browser, both re-checked here. Otherwise: nothing.
-    '
-    '    The recorded window is CONSUMED (swapped to Zero) whether or not the gate
-    '    passes, so one address-bar read authorises at most one redirect.
-    '
-    '    The three ACTIONS are handed to PerformRedirectSteps rather than run here,
-    '    so their ORDER and their refusal rule are unit-testable without a browser;
-    '    this function is only the lookup that finds what to hand it.
-    Private Function LivePerformRedirect(ByVal target As String) As Boolean
-        Dim readWindow As IntPtr = System.Threading.Interlocked.Exchange(lastReadWindow, IntPtr.Zero)
-        Dim h As IntPtr = GetForegroundWindow()
-        If Not MayRedirectToWindow(readWindow, h, ProcessNameOfWindow(h)) Then Return False
-        Dim root As AutomationElement = AutomationElement.FromHandle(h)
-        If root Is Nothing Then Return False
-        Dim box As AutomationElement = FindOmnibox(root)
-        If box Is Nothing Then Return False
-        Dim vp As ValuePattern = TryCast(box.GetCurrentPattern(ValuePattern.Pattern), ValuePattern)
-        If vp Is Nothing OrElse vp.Current.IsReadOnly Then Return False
-        Return PerformRedirectSteps(Sub() box.SetFocus(),
-                                    Sub() vp.SetValue(target),
-                                    AddressOf PressEnter)
+    ' F14/F34: recheck the foreground and its process after any slow UIA work.
+    Friend Function CanAct(ByVal bar As AddressBar, ByVal ownsPass As Func(Of Boolean)) As Boolean
+        Dim process As String = bar.ProcessName(bar.Window)
+        Return MayRedirectToWindow(bar.Window, bar.Foreground(), process) AndAlso ownsPass()
     End Function
 
-    '    The two synthesized VK_RETURN events, down then up.
-    Private Sub PressEnter()
-        SendKeyEvent(VkReturn, 0, 0UI, UIntPtr.Zero)
-        SendKeyEvent(VkReturn, 0, KeyEventKeyUp, UIntPtr.Zero)
-    End Sub
+    ' SetValue only edits. Post directly to the window that passed the gate. The
+    ' unsigned scan/transition bits must also survive widening to 64 bits.
+    Friend Function PressEnter(ByVal h As IntPtr, ByVal post As PostWindowMessage) As Boolean
+        Return post(h, WmKeyDown, VkReturn, New UIntPtr(&H1C0001UI)) AndAlso
+               post(h, WmKeyUp, VkReturn, New UIntPtr(&HC01C0001UI))
+    End Function
 
-    '    The redirect's three steps, in order, with the one rule that matters:
-    '
-    '        IF FOCUS FAILS, NOTHING IS TYPED AND NO KEY IS SENT.
-    '
-    '    Focus is a PRECONDITION, not a best effort. The Enter is a SYNTHESIZED
-    '    GLOBAL KEY EVENT - it goes wherever focus currently is - so sending it
-    '    after a failed SetFocus means pressing Enter on whatever the user is
-    '    actually in: a page element, a button, a half-filled form. That is the one
-    '    way this whole feature could do something the user did not ask for, and it
-    '    would be doing it on THEIR keyboard focus, not on a block. Refusing costs
-    '    one nudge; the next beat past the cooldown tries again, and the hosts block
-    '    (the actual enforcement) never depended on this at all.
-    '
-    '    Extracted from LivePerformRedirect purely so this refusal can be pinned by
-    '    a test: the steps arrive as delegates, so UrlWatchSeamTests can hand it a
-    '    focus step that throws and assert the other two were never invoked. No UIA
-    '    type appears in the signature, so a test run still loads no UIAutomation.
-    '    Total: a Nothing step or a throw from any step yields False.
+    ' Queuing the key isn't confirmation. Poll briefly on the pool thread.
+    Friend Function SawSubmission(ByVal bar As AddressBar, ByVal ownsPass As Func(Of Boolean)) As Boolean
+        Const waitMs As Integer = 500
+        Const pollMs As Integer = 50
+        Const lastProbe As Integer = waitMs \ pollMs
+        Dim started As Long = bar.Tick()
+        For probe As Integer = 0 To lastProbe
+            If Not bar.HasFocus() Then Return CanAct(bar, ownsPass)
+            Dim left As Long = waitMs - (bar.Tick() - started)
+            If probe = lastProbe OrElse left <= 0 OrElse Not ownsPass() Then Exit For
+            bar.Pause(CInt(Math.Min(CLng(pollMs), left)))
+        Next
+        Return False
+    End Function
+
+    ' IF FOCUS FAILS, NOTHING IS TYPED AND NO KEY IS SENT. Even a window-targeted
+    ' Enter could activate a button on the page if the address bar did not get focus.
     Friend Function PerformRedirectSteps(ByVal takeFocus As RedirectStep,
                                          ByVal typeTarget As RedirectStep,
-                                         ByVal pressEnter As RedirectStep) As Boolean
+                                         ByVal pressEnter As RedirectStep,
+                                         Optional ByVal canType As Func(Of Boolean) = Nothing) As Boolean
         If takeFocus Is Nothing OrElse typeTarget Is Nothing OrElse pressEnter Is Nothing Then Return False
         Try
             takeFocus()
-        Catch ex As Exception
-            Return False
-        End Try
-        Try
+            If canType IsNot Nothing AndAlso Not canType() Then Return False
             typeTarget()
             pressEnter()
+            Return True
         Catch ex As Exception
-            ' A SetValue that throws leaves the omnibox untouched; one that throws
-            ' AFTER writing leaves the target text sitting there unnavigated, which
-            ' is inert - the user's next keystroke replaces it.
             Return False
         End Try
-        Return True
     End Function
 
     '    The address-bar element inside a browser window, or Nothing.

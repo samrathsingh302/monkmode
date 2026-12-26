@@ -1,0 +1,1184 @@
+// Copyright (C) 2026 Samrath Singh
+//
+// This file is part of MonkMode, a fork of Cold Turkey.
+// Source: https://github.com/samrathsingh302/monkmode
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// All input, time and delivery are local to a test. No form, UIA, user32 or global hooks.
+using System.Globalization;
+using Form = mm_notify.Form1;
+using Ini = mm_notify.IniFile;
+using Watch = mm_notify.UrlWatch;
+
+namespace MonkMode.Tests;
+
+public class UrlSubmissionTests
+{
+    private const long Start = 100_000;
+    private const string Host = "web.whatsapp.com";
+    private const string Home = "https://web.whatsapp.com/";
+    private static readonly DateTime Now = new(2026, 12, 26, 18, 0, 0, DateTimeKind.Utc);
+    private static readonly string Folder = AppContext.BaseDirectory;
+    private static readonly string Page = new Uri(Path.Combine(Folder, "blocked.html")).AbsoluteUri
+        + "#h=" + Host + "&u=19%3A00&r=1%20h";
+
+    private static string Stamp(int minutes) => Now.AddMinutes(minutes).ToString(CultureInfo.GetCultureInfo("en-CA"));
+
+    private static Ini Block(string patterns = Host, string sites = "")
+    {
+        var ini = new Ini();
+        ini.SetKeyValue("Time", "HighWater", Stamp(0));
+        ini.SetKeyValue("Slot1", "Id", "42");
+        ini.SetKeyValue("Slot1", "UrlPatterns", patterns);
+        ini.SetKeyValue("Slot1", "Sites", sites);
+        ini.SetKeyValue("Slot1", "Until", Stamp(60));
+        return ini;
+    }
+
+    // One new bar per read. The window, its contents and its focus can outlive the pass.
+    private sealed class Browser
+    {
+        public nint Window = 0x1234, Front = 0x1234;
+        public string Process = "brave", Text = Home;
+        public bool Focused, CanFocus = true;
+        public int? LoseFocusAfter = 0;
+        public int Opens, FocusCalls, Waited, Probes;
+        public uint RefuseMessage;
+        public Action<string>? At;
+        public readonly List<string> Writes = new();
+        public readonly List<(nint Window, uint Message, ulong Key, ulong Data)> Posts = new();
+
+        public Watch.AddressBar Open()
+        {
+            Opens++;
+            At?.Invoke("open");
+            int? posted = null;
+            return new Watch.AddressBar(Window)
+            {
+                Foreground = () => { At?.Invoke("foreground"); return Front; },
+                ProcessName = _ => { At?.Invoke("process"); return Process; },
+                ReadValue = () => { At?.Invoke("read"); return Text; },
+                TakeFocus = () => { FocusCalls++; At?.Invoke("focus"); Focused = CanFocus; },
+                SetValue = value =>
+                {
+                    At?.Invoke("write");
+                    Writes.Add(value);
+                    Text = value;
+                    At?.Invoke("typed");
+                },
+                HasFocus = () =>
+                {
+                    if (posted is int start)
+                    {
+                        Probes++;
+                        At?.Invoke("probe");
+                        if (LoseFocusAfter is int ms && Waited - start >= ms) Focused = false;
+                    }
+                    else At?.Invoke("focused");
+                    return Focused;
+                },
+                Post = (h, message, key, data) =>
+                {
+                    Posts.Add((h, message, key.ToUInt64(), data.ToUInt64()));
+                    At?.Invoke(message == 0x100 ? "down" : "up");
+                    if (message == RefuseMessage) return false;
+                    if (message == 0x101) posted = Waited;
+                    return true;
+                },
+                Tick = () => Waited,
+                Pause = ms => { At?.Invoke("wait"); Waited += ms; }
+            };
+        }
+    }
+
+    // Stamps are already plaintext. Run the real latch, step and delivery gate.
+    private Form.UrlWatcher watcher = new(s => s);
+    private readonly Browser browser = new();
+    private readonly List<string> credits = new(), toasts = new();
+
+    private Form.WatchOutcome Beat(Ini? ini, long tick = Start, string process = "brave",
+        Browser? window = null, string? folder = null, Func<Ini?>? readConfig = null,
+        Func<Watch.AddressBar?>? readBar = null)
+    {
+        Assert.True(watcher.TryStart(tick));
+        try
+        {
+            var result = watcher.WatchStep(tick, readConfig ?? (() => ini), process, tick, Now, TimeZoneInfo.Utc,
+                folder ?? Folder, readBar ?? (window ?? browser).Open);
+            result.Deliver(credits.Add, toasts.Add);
+            return result;
+        }
+        finally { watcher.Release(tick); }
+    }
+
+    private void Miss(Ini ini)
+    {
+        browser.LoseFocusAfter = null;
+        var result = Beat(ini);
+        Assert.False(result.Performed);
+        Assert.Equal("", result.CreditTarget);
+        Assert.Equal("", result.Toast);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+        Assert.True(browser.Focused);
+        Assert.Equal(500, browser.Waited);
+        Assert.InRange(browser.Probes, 2, 21);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(browser.Writes);
+        browser.LoseFocusAfter = 0;
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 76)]
+    [InlineData(true, 500)]
+    public void OnlyObservedSubmissionCreditsTheHit(bool site, int delay)
+    {
+        var ini = site ? Block("", Host) : Block();
+        browser.LoseFocusAfter = delay;
+        var result = Beat(ini);
+        Assert.True(result.Performed);
+        Assert.Equal(Page, result.Target);
+        Assert.Equal(new[] { Page }, browser.Writes);
+        Assert.Equal(new (nint, uint, ulong, ulong)[]
+        {
+            (0x1234, 0x100, 13, 0x001C0001),
+            (0x1234, 0x101, 13, 0xC01C0001)
+        }, browser.Posts);
+        Assert.InRange(browser.Waited, delay, Math.Min(delay + 49, 500));
+        Assert.Equal(site ? Page : Home, Assert.Single(credits));
+        if (site) Assert.Equal(Host + " is blocked until 19:00 — 1 h left", Assert.Single(toasts));
+        else
+        {
+            Assert.Equal("42", Form.SlotIdOwningTarget(ini, result.CreditTarget));
+            Assert.Empty(toasts);
+        }
+        result.Deliver(credits.Add, toasts.Add);   // Re-delivery cannot count the hit twice.
+        browser.Focused = true;     // The user clicks into the address bar afterwards.
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(credits);
+        Assert.Equal(site ? 1 : 0, toasts.Count);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ExactEditRunsAllThreeStepsAtTheCooldown(bool site, bool focused)
+    {
+        var ini = site ? Block("", Host) : Block();
+        Miss(ini);
+        Assert.Equal(Page, browser.Text);
+        Assert.Equal(2_000, Form.UrlWatchIntervalMs);
+        Assert.Equal(5_000, Watch.RedirectCooldownMs);
+        // Clicking back into WhatsApp and manually submitting the edit look identical here.
+        browser.Focused = focused;
+        var actions = new List<string>();
+        browser.At = step => { if (step is "focus" or "write" or "down" or "up") actions.Add(step); };
+        foreach (var ms in new[] { 2_000, 4_000, 4_999 }) Assert.False(Beat(ini, Start + ms).Performed);
+        Assert.Empty(actions);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+
+        ini.SetKeyValue("Time", "HighWater", Stamp(1));   // rebuilding would change the fragment
+        var result = Beat(ini, Start + 5_000);
+        Assert.True(result.Performed);
+        Assert.Equal(Page, result.Target);
+        Assert.Equal(new[] { "focus", "write", "down", "up" }, actions);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(4, browser.Posts.Count);
+        Assert.Equal(browser.Posts.Take(2), browser.Posts.Skip(2));
+        Assert.Equal(site ? Page : Home, Assert.Single(credits));
+        if (site) Assert.Equal(Host + " is blocked until 19:00 — 1 h left", Assert.Single(toasts));
+        else Assert.Empty(toasts);
+        browser.Focused = true;
+        Assert.False(Beat(ini, Start + 11_000).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Equal(2, browser.Writes.Count);
+        Assert.Equal(4, browser.Posts.Count);
+        Assert.Single(credits);
+        Assert.Equal(site ? 1 : 0, toasts.Count);
+    }
+
+    [Fact]
+    public void MissesKeepRetryingAtTheCooldownUntilSeen()
+    {
+        var ini = Block("", Host);
+        Miss(ini);
+        browser.LoseFocusAfter = null;
+        for (int i = 1; i <= 20; i++)
+        {
+            browser.Focused = i % 2 == 0;
+            long tick = Start + i * 5_000;
+            Assert.False(Beat(ini, tick - 1).Performed);
+            Assert.Equal(i, browser.FocusCalls);
+            Assert.False(Beat(ini, tick).Performed);
+            Assert.Equal(i + 1, browser.FocusCalls);
+            Assert.Equal(i + 1, browser.Writes.Count);
+            Assert.Equal(2 * (i + 1), browser.Posts.Count);
+            Assert.Empty(credits);
+            Assert.Empty(toasts);
+        }
+        browser.LoseFocusAfter = 50;
+        Assert.True(Beat(ini, Start + 105_000).Performed);
+        browser.Focused = true;
+        Assert.False(Beat(ini, Start + 405_000).Performed);
+        Assert.Equal(22, browser.FocusCalls);
+        Assert.Equal(Enumerable.Repeat(Page, 22), browser.Writes);
+        Assert.Equal(44, browser.Posts.Count);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Theory]
+    [InlineData("focus")]
+    [InlineData("focus refused")]
+    [InlineData("write")]
+    [InlineData("front changed")]
+    [InlineData("process changed")]
+    [InlineData("switch during focus")]
+    [InlineData("quit during focus")]
+    [InlineData("zero handle")]
+    [InlineData("not watched")]
+    public void CannotTypeOrPostWithoutFocusAndTheReadWindow(string reason)
+    {
+        browser.At = step =>
+        {
+            if (step == reason) throw new InvalidOperationException();
+            if (step == "read" && reason == "front changed") browser.Front++;
+            if (step == "read" && reason == "process changed") browser.Process = "notepad";
+            if (step == "focus" && reason == "switch during focus") browser.Front++;
+            if (step == "focus" && reason == "quit during focus") browser.Process = "notepad";
+        };
+        if (reason == "focus refused") browser.CanFocus = false;
+        if (reason == "zero handle") browser.Front = browser.Window = 0;
+        var ini = Block();
+        Assert.False(Beat(ini, process: reason == "not watched" ? "firefox" : "brave").Performed);
+        if (reason == "not watched") Assert.Equal(0, browser.Opens);
+        Assert.Empty(browser.Writes);
+        Assert.Empty(browser.Posts);
+        Assert.Empty(credits);
+
+        browser.At = null;
+        browser.Window = browser.Front = 0x1234;
+        browser.Process = "brave";
+        browser.CanFocus = true;
+        browser.Focused = true;
+        browser.Text = Page;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Empty(browser.Writes);
+        Assert.Empty(browser.Posts);
+    }
+
+    [Theory]
+    [InlineData("text")]
+    [InlineData("focus")]
+    [InlineData("front")]
+    [InlineData("process")]
+    [InlineData("read fault")]
+    [InlineData("focus fault")]
+    public void ARefusalAfterTypingStopsEnterButKeepsTheAttempt(string change)
+    {
+        browser.At = step =>
+        {
+            if (step != "typed") return;
+            if (change == "text") browser.Text += " ";
+            if (change == "focus") browser.Focused = false;
+            if (change == "front") browser.Front++;
+            if (change == "process") browser.Process = "explorer";
+            if (change == "read fault") browser.At = s => { if (s == "read") throw new IOException(); };
+            if (change == "focus fault") browser.At = s => { if (s == "focused") throw new IOException(); };
+        };
+        var ini = Block();
+        Assert.False(Beat(ini).Performed);
+        Assert.Single(browser.Writes);
+        Assert.Empty(browser.Posts);
+        Assert.Empty(credits);
+        browser.At = null;
+        browser.Focused = false;
+        browser.Text = Page;
+        browser.Front = browser.Window;
+        browser.Process = "brave";
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Equal(Home, Assert.Single(credits));
+    }
+
+    [Theory]
+    [InlineData("case")]
+    [InlineData("space")]
+    [InlineData("decoded")]
+    [InlineData("fragment")]
+    [InlineData("other page")]
+    public void ARealEditDiscardsTheAttemptEvenIfTheOldTextReturns(string reason)
+    {
+        var ini = Block();
+        Miss(ini);
+        switch (reason)
+        {
+            case "case": browser.Text = Page.ToUpperInvariant(); break;
+            case "space": browser.Text += " "; break;
+            case "decoded": browser.Text = Uri.UnescapeDataString(Page); break;
+            case "fragment": browser.Text = Page.Replace("19%3A00", "20%3A00"); break;
+            case "other page": browser.Text = "https://example.com/"; break;
+        }
+        browser.Focused = false;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        browser.Text = Page;
+        browser.Focused = true;
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Single(browser.Writes);
+        Assert.Equal(1, browser.FocusCalls);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+    }
+
+    [Theory]
+    [InlineData("open")]
+    [InlineData("read")]
+    [InlineData("foreground")]
+    [InlineData("process")]
+    [InlineData("no bar")]
+    [InlineData("no value")]
+    [InlineData("empty value")]
+    [InlineData("no foreground")]
+    [InlineData("front changed")]
+    [InlineData("process changed")]
+    [InlineData("no config")]
+    [InlineData("config fault")]
+    [InlineData("reload missing")]
+    [InlineData("reload fault")]
+    public void AnUnreliableReadOnlySkipsThatBeat(string reason)
+    {
+        var ini = Block();
+        Miss(ini);
+        int loads = 0;
+        Ini? Config()
+        {
+            loads++;
+            if (reason == "no config" || (reason == "reload missing" && loads == 2)) return null;
+            if (reason == "config fault" || (reason == "reload fault" && loads == 2)) throw new IOException();
+            return ini;
+        }
+        // A different string is only evidence of an edit in the right foreground browser.
+        if (reason is "front changed" or "process changed") browser.Text = "other.example";
+        browser.At = step =>
+        {
+            if (step == reason) throw new IOException();
+            if (step == "read" && reason == "front changed") browser.Front++;
+            if (step == "read" && reason == "process changed") browser.Process = "bravery";
+        };
+        if (reason == "no value") browser.Text = null!;
+        if (reason == "empty value") browser.Text = "";
+        if (reason == "no foreground") browser.Front = 0;
+        Assert.False(Beat(ini, Start + 6_000, readConfig: Config,
+            readBar: () => reason == "no bar" ? null : browser.Open()).Performed);
+        Assert.Equal(1, browser.FocusCalls);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        browser.At = null;
+        browser.Front = browser.Window;
+        browser.Process = "brave";
+        browser.Text = Page;
+        Assert.True(Beat(ini, Start + 8_000).Performed);   // a skipped read spent no cooldown
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Single(credits);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASlotReadFaultCannotRetireAnAttempt(bool site)
+    {
+        bool fault = false;
+        watcher = new(s => fault && s == Stamp(60) ? throw new IOException() : s);
+        var ini = site ? Block("", Host) : Block();
+        Miss(ini);
+        fault = true;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Single(browser.Writes);
+        fault = false;
+        Assert.True(Beat(ini, Start + 12_000).Performed);
+        Assert.Single(credits);
+    }
+
+    [Fact]
+    public void OtherWindowsAndProgramsCanStayInFrontForManyBeats()
+    {
+        var ini = Block();
+        Miss(ini);
+        var other = new Browser { Window = 123, Front = 123, Text = Page, Focused = true };
+        for (int i = 1; i <= 12; i++)
+        {
+            string process = i % 2 == 0 ? "chrome" : "notepad";
+            Assert.False(Beat(ini, Start + i * 2_000, process, other).Performed);
+        }
+        Assert.InRange(other.Opens, 1, 6);
+        Assert.Equal(0, other.FocusCalls);
+        Assert.Empty(other.Writes);
+        Assert.Empty(other.Posts);
+        Assert.Empty(credits);
+        browser.Focused = false;
+        Assert.True(Beat(ini, Start + 26_000).Performed);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(4, browser.Posts.Count);
+        Assert.All(browser.Posts, key => Assert.Equal(browser.Window, key.Window));
+        Assert.Single(credits);
+    }
+
+    [Fact]
+    public void ASecondWindowCanHaveItsOwnHitAndMissWithoutReplacingTheFirst()
+    {
+        var ini = Block(Host + "|instagram.com/reels");
+        Miss(ini);
+        var other = new Browser { Window = 123, Front = 123, Text = "instagram.com/reels/42", LoseFocusAfter = null };
+        Assert.False(Beat(ini, Start + 4_999, window: other).Performed);
+        Assert.Empty(other.Writes);
+        Assert.False(Beat(ini, Start + 5_000, window: other).Performed);
+        Assert.Equal("https://instagram.com/", Assert.Single(other.Writes));
+        Assert.False(Beat(ini, Start + 9_999).Performed);
+        Assert.Single(browser.Writes);
+        Assert.True(Beat(ini, Start + 10_000).Performed);
+        other.LoseFocusAfter = 0;
+        Assert.True(Beat(ini, Start + 15_000, window: other).Performed);
+        Assert.Equal(new[] { Home, "https://instagram.com/" }, credits);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(new[] { "https://instagram.com/", "https://instagram.com/" }, other.Writes);
+        Assert.All(other.Posts, key => Assert.Equal(other.Window, key.Window));
+    }
+
+    [Fact]
+    public void PendingWindowsAreBoundedAndRepeatedMissesUseOneSlot()
+    {
+        var ini = Block();
+        long tick = Start;
+        var windows = Enumerable.Range(1, 17)
+            .Select(i => new Browser { Window = i, Front = i, LoseFocusAfter = null }).ToList();
+        foreach (var w in windows)
+        {
+            Assert.False(Beat(ini, tick += 5_000, window: w).Performed);
+            Assert.False(Beat(ini, tick += 5_000, window: w).Performed);
+            Assert.Equal(new[] { Page, Page }, w.Writes);
+            w.LoseFocusAfter = 0;
+        }
+        Assert.False(Beat(ini, tick += 5_000, window: windows[0]).Performed);
+        Assert.Equal(4, windows[0].Posts.Count);
+        foreach (var w in windows.Skip(1)) Assert.True(Beat(ini, tick += 5_000, window: w).Performed);
+        Assert.Equal(16, credits.Count);
+    }
+
+    [Fact]
+    public void ARefusedOrFinishedWriteCannotEvictAnUnsubmittedOne()
+    {
+        var ini = Block();
+        long tick = Start;
+        var windows = Enumerable.Range(1, 16)
+            .Select(i => new Browser { Window = i, Front = i, LoseFocusAfter = null }).ToList();
+        foreach (var w in windows) Assert.False(Beat(ini, tick += 5_000, window: w).Performed);
+        browser.At = step => { if (step == "write") throw new IOException(); };
+        Assert.False(Beat(ini, tick += 5_000).Performed);
+        Assert.Empty(browser.Writes);
+        browser.At = null;
+        Assert.True(Beat(ini, tick += 5_000).Performed);
+        foreach (var w in windows)
+        {
+            w.LoseFocusAfter = 0;
+            Assert.True(Beat(ini, tick += 5_000, window: w).Performed);
+        }
+        Assert.Equal(17, credits.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABlockedAddressBackInTheBarGetsANormalHitOnThatBeat(bool sameSite)
+    {
+        var ini = Block(Host + "|instagram.com/reels");
+        browser.At = step => { if (step == "typed") browser.Focused = false; };
+        Assert.False(Beat(ini).Performed);
+        Assert.Empty(browser.Posts);
+        browser.At = null;
+        browser.Text = sameSite ? Home : "instagram.com/reels/42";
+        ini.SetKeyValue("Time", "HighWater", Stamp(1));
+        var hit = Beat(ini, Start + 5_000);
+        Assert.True(hit.Performed);
+        string target = sameSite ? Page.Replace("19%3A00&r=1%20h", "18%3A59&r=59%20m") : "https://instagram.com/";
+        Assert.Equal(new[] { Page, target }, browser.Writes);
+        Assert.Equal(sameSite ? Home : target, Assert.Single(credits));
+        Assert.Equal(2, browser.Posts.Count);
+        browser.Text = Page;
+        Assert.False(Beat(ini, Start + 10_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+    }
+
+    [Fact]
+    public void ClickingInTheBlockPageNeverCreatesARetry()
+    {
+        var ini = Block(Host + "|" + Folder[0] + "|blocked.html");
+        browser.Focused = true;
+        long tick = Start;
+        var bare = Page["file:///".Length..];
+        foreach (var text in new[] { Page, bare, Uri.UnescapeDataString(bare), bare.Replace('/', '\\') })
+        {
+            browser.Text = text;
+            Assert.False(Beat(ini, tick += 6_000).Performed);
+        }
+        Assert.Empty(browser.Writes);
+        Assert.Empty(browser.Posts);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData(false, "expired")]
+    [InlineData(true, "expired")]
+    [InlineData(false, "retired")]
+    [InlineData(true, "retired")]
+    [InlineData(false, "unrelated")]
+    [InlineData(true, "unrelated")]
+    [InlineData(false, "no deadline")]
+    [InlineData(true, "no deadline")]
+    public void OnlyALiveSlotHoldingTheRuleCanRetry(bool site, string reason)
+    {
+        var ini = site ? Block("", Host) : Block();
+        Miss(ini);
+        var next = site ? Block("", Host) : Block();
+        if (reason == "expired") next.SetKeyValue("Time", "HighWater", Stamp(60));
+        if (reason == "retired") next = new Ini();
+        if (reason == "no deadline") next.SetKeyValue("Slot1", "Until", "");
+        if (reason == "unrelated") next = Block(Host + "/send", "other.example");
+        next.SetKeyValue("Slot2", "Sites", "example.net");
+        next.SetKeyValue("Slot2", "Until", Stamp(120));
+        Assert.False(Beat(next, Start + 6_000).Performed);
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(browser.Writes);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+    }
+
+    [Fact]
+    public void TheRawUrlUnionStillPermitsAFreshHitButCannotAuthorizeARetry()
+    {
+        var ini = Block();
+        ini.SetKeyValue("Slot1", "Until", "");
+        Miss(ini);
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.False(Beat(Block(), Start + 12_000).Performed);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData("notepad")]
+    [InlineData("msedge")]
+    public void ExpiryWhileAwayCannotLeakIntoALaterBlock(string process)
+    {
+        var ini = Block();
+        Miss(ini);
+        var ended = Block();
+        ended.SetKeyValue("Time", "HighWater", Stamp(60));
+        var other = new Browser { Front = 123, Window = 123, Text = "other.example" };
+        Assert.False(Beat(ended, Start + 2_000, process, other).Performed);
+        Assert.Empty(other.Writes);
+        Assert.Empty(other.Posts);
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    [Fact]
+    public void AReloadCanRetireAnotherWindowsRule()
+    {
+        var both = Block(Host + "|instagram.com/reels");
+        Miss(both);
+        var other = new Browser { Window = 123, Front = 123, Text = "instagram.com/reels/one" };
+        var remaining = Block("instagram.com/reels");
+        Assert.True(Beat(both, Start + 6_000, window: other,
+            readConfig: () => other.Writes.Count == 0 ? both : remaining).Performed);
+        Assert.False(Beat(both, Start + 12_000).Performed);   // even though WhatsApp is armed again
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Equal("https://instagram.com/", Assert.Single(credits));
+    }
+
+    [Fact]
+    public void AHomeRuleIsNotTheWholeHostRuleThatFired()
+    {
+        browser.Text = Home + "send";
+        Miss(Block());
+        Assert.False(Beat(Block(Host + "/"), Start + 6_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    [Fact]
+    public void RetryChecksTheOriginalPathNotTheHomePageOrTheStatsOwner()
+    {
+        browser.Text = "instagram.com/reels/one";
+        var ini = Block("instagram.com/reels");
+        ini.SetKeyValue("Slot2", "UrlPatterns", "instagram.com/");
+        ini.SetKeyValue("Slot2", "Until", Stamp(120));
+        Miss(ini);
+        Assert.StartsWith("file:///", browser.Text);
+        ini.SetKeyValue("Time", "HighWater", Stamp(60));
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData("instagram.com/reels", "instagram.com/reels/42", "https://instagram.com/")]
+    [InlineData("youtube.com/shorts", "m.youtube.com/shorts/42", Watch.YouTubeRedirect)]
+    public void OrdinaryUrlTargetsCanRetryWhenAnotherSlotStillHasThePattern(string pattern, string url, string target)
+    {
+        browser.Text = url;
+        var ini = Block(pattern);
+        Miss(ini);
+        Assert.Equal(target, browser.Text);
+        ini.SetKeyValue("Time", "HighWater", Stamp(60));
+        ini.SetKeyValue("Slot2", "UrlPatterns", "  " + pattern.ToUpperInvariant() + "  |abc");
+        ini.SetKeyValue("Slot2", "Until", Stamp(120));
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(target, Assert.Single(credits));
+        Assert.Equal(new[] { target, target }, browser.Writes);
+        Assert.Equal(4, browser.Posts.Count);
+        Assert.Empty(toasts);
+    }
+
+    [Theory]
+    [InlineData("pending url")]
+    [InlineData("scheduled url")]
+    [InlineData("scheduled site")]
+    [InlineData("site variant")]
+    public void TheExistingSlotAndHostRulesAlsoApplyAfterAMiss(string kind)
+    {
+        var ini = kind.EndsWith("url") ? Block() : Block("", "whatsapp.com");
+        if (kind != "site variant") ini.SetKeyValue("Slot1", "Until", "");
+        if (kind == "pending url") ini.SetKeyValue("Slot1", "StartAt", Stamp(15));
+        if (kind.StartsWith("scheduled")) ini.SetKeyValue("Slot1", "ScheduleActiveUntil", Stamp(60));
+        if (kind == "scheduled site")
+        {
+            ini.SetKeyValue("Slot1", "Sites", "");
+            ini.SetKeyValue("Slot1", "ScheduleSpec", "v2;12345:0900-1900;sites=whatsapp.com");
+        }
+        Miss(ini);
+        var target = Assert.Single(browser.Writes);
+        Assert.Contains("#h=" + Host, target);
+        browser.Focused = false;
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(new[] { target, target }, browser.Writes);
+        Assert.Equal(kind.EndsWith("url") ? Home : target, Assert.Single(credits));
+        Assert.Equal(kind.EndsWith("url") ? 0 : 1, toasts.Count);
+    }
+
+    [Theory]
+    [InlineData("open")]
+    [InlineData("read")]
+    [InlineData("foreground")]
+    [InlineData("process")]
+    [InlineData("focus")]
+    [InlineData("focused")]
+    [InlineData("write")]
+    [InlineData("typed")]
+    [InlineData("down")]
+    [InlineData("up")]
+    [InlineData("probe")]
+    [InlineData("wait")]
+    public void ProviderFailuresEarnNoCreditAndLeaveLaterBeatsRunning(string fault)
+    {
+        var ini = Block("", Host);
+        browser.LoseFocusAfter = null;
+        browser.At = step => { if (step == fault) throw new InvalidOperationException(); };
+        Assert.False(Beat(ini).Performed);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+        int written = browser.Writes.Count;
+        browser.At = null;
+        browser.LoseFocusAfter = 0;
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(written + 1, browser.Writes.Count);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+        Assert.Equal(Host, ini.GetKeyValue("Slot1", "Sites"));
+        Assert.Equal(Stamp(60), ini.GetKeyValue("Slot1", "Until"));
+        Assert.Equal(Stamp(0), ini.GetKeyValue("Time", "HighWater"));
+    }
+
+    [Theory]
+    [InlineData(0x100)]
+    [InlineData(0x101)]
+    public void ARefusedPostCannotEarnCredit(int message)
+    {
+        browser.RefuseMessage = (uint)message;
+        var ini = Block();
+        Assert.False(Beat(ini).Performed);
+        Assert.Empty(credits);
+        Assert.Equal(message == 0x100 ? 1 : 2, browser.Posts.Count);
+        browser.RefuseMessage = 0;
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Single(credits);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+    }
+
+    [Theory]
+    [InlineData("focus")]
+    [InlineData("focus refused")]
+    [InlineData("focused")]
+    [InlineData("write")]
+    [InlineData("switch during focus")]
+    [InlineData("quit during focus")]
+    public void FailingBeforeRetypingLeavesThePreviousEditPending(string reason)
+    {
+        var ini = Block();
+        Miss(ini);
+        browser.Focused = false;
+        browser.CanFocus = reason != "focus refused";
+        browser.At = step =>
+        {
+            if (step == reason) throw new IOException();
+            if (step == "focus" && reason == "switch during focus") browser.Front++;
+            if (step == "focus" && reason == "quit during focus") browser.Process = "notepad";
+        };
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        browser.At = null;
+        browser.Front = browser.Window;
+        browser.Process = "brave";
+        browser.CanFocus = true;
+        Assert.False(Beat(ini, Start + 10_999).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.True(Beat(ini, Start + 11_000).Performed);
+        Assert.Equal(3, browser.FocusCalls);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Single(credits);
+    }
+
+    [Fact]
+    public void AUserEditWhileRetakingFocusIsNotOverwritten()
+    {
+        var ini = Block();
+        Miss(ini);
+        browser.At = step => { if (step == "focus") browser.Text = "new draft"; };
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal("new draft", browser.Text);
+        browser.At = null;
+        browser.Text = Page;
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData("switch")]
+    [InlineData("quit")]
+    public void LosingFocusInTheWrongForegroundCannotConfirmSubmission(string change)
+    {
+        var ini = Block("", Host);
+        browser.At = step =>
+        {
+            if (step != "probe") return;
+            if (change == "switch") browser.Front++;
+            else browser.Process = "explorer";
+        };
+        Assert.False(Beat(ini).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+        browser.At = null;
+        browser.Process = "brave";
+        browser.Front = browser.Window;
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.FocusCalls);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Fact]
+    public void RetrySharesTheAttemptCooldownAndSiteToastLatchWithFreshHits()
+    {
+        var ini = Block("", Host);
+        Miss(ini);
+        Assert.True(Beat(ini, Start + 6_000).Performed);
+        browser.Text = Home;
+        int opens = browser.Opens;
+        Assert.False(Beat(ini, Start + 10_999).Performed);
+        Assert.Equal(opens, browser.Opens);
+        Assert.True(Beat(ini, Start + 11_000).Performed);
+        Assert.Equal(2, credits.Count);
+        Assert.Single(toasts);
+        browser.Text = Home;
+        Assert.True(Beat(ini, Start + 306_000).Performed);
+        Assert.Equal(2, toasts.Count);
+    }
+
+    [Fact]
+    public void ToastHistoryIsBoundedWithoutDroppingALiveLatch()
+    {
+        var latch = new Watch.HostLatch(Watch.SiteToastLatchMs);
+        for (int i = 0; i < 60; i++) Assert.True(latch.TryTake($"site{i}", Start + i * 5_000));
+        Assert.False(latch.TryTake("extra", Start + 299_999));   // faster than the watcher can fire
+        Assert.True(latch.TryTake("extra", Start + 300_000));
+        Assert.False(latch.TryTake("SITE1", Start + 304_999));
+        Assert.True(latch.TryTake("site1", Start + 305_000));
+        Assert.False(latch.TryTake("extra", Start + 305_000));
+    }
+
+    [Fact]
+    public void MissingPageKeepsTheUrlFallbackAndSkipsASite()
+    {
+        string absent = Path.Combine(Folder, "absent-page");
+        Assert.False(Beat(Block("", Host), folder: absent).Performed);
+        Assert.Empty(browser.Posts);
+        Assert.Equal(Home, Beat(Block(), Start + 2_000, folder: absent).Target);
+        Assert.Equal(Home, Assert.Single(credits));
+        Assert.Empty(toasts);
+    }
+
+    [Fact]
+    public void ARefusedWriteOfTextAlreadyInTheBarIsNotOurEdit()
+    {
+        var ini = Block();
+        browser.At = step => { if (step == "write") throw new IOException(); };
+        Assert.False(Beat(ini, folder: Path.Combine(Folder, "absent-page")).Performed);
+        Assert.Equal(Home, browser.Text);   // the fallback was already there before the refusal
+        Assert.Empty(browser.Writes);
+        Assert.Empty(browser.Posts);
+        browser.At = null;
+        Assert.Equal(Page, Beat(ini, Start + 6_000).Target);   // a fresh hit uses the available page
+        Assert.Equal(Page, Assert.Single(browser.Writes));
+        Assert.Equal(Home, Assert.Single(credits));
+    }
+
+    [Fact]
+    public void ExpiringAMissedFallbackCannotTurnItIntoAFreshHitOnThatBeat()
+    {
+        var ini = Block();
+        browser.LoseFocusAfter = null;
+        Assert.False(Beat(ini, folder: Path.Combine(Folder, "absent-page")).Performed);
+        Assert.Equal(Home, Assert.Single(browser.Writes));
+        browser.LoseFocusAfter = 0;
+        ini.SetKeyValue("Time", "HighWater", Stamp(60));  // plaintext pattern still present
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(1, browser.FocusCalls);
+        Assert.Single(browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+    }
+
+    // The old pass is inside a provider call when the other one takes over.
+    private async Task StallPass(Ini ini, long tick, string stalledAt, Action duringStall, bool failOnReturn = false)
+    {
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        browser.At = step =>
+        {
+            if (step != stalledAt) return;
+            browser.At = null;
+            waiting.SetResult();
+            resume.Wait(TimeSpan.FromSeconds(15));
+            if (failOnReturn) throw new IOException();
+        };
+        var old = Task.Run(() => Beat(ini, tick));
+        Form.WatchOutcome result;
+        try
+        {
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            duringStall();
+        }
+        finally
+        {
+            resume.Set();
+            result = await old;
+        }
+        Assert.False(result.Performed);
+    }
+
+    [Theory]
+    [InlineData("read", false)]
+    [InlineData("focus", false)]
+    [InlineData("typed", false)]
+    [InlineData("probe", false)]
+    [InlineData("probe", true)]
+    public async Task LatePassCannotPostOrOverwriteItsReplacement(string stalledAt, bool sawBlur)
+    {
+        browser.LoseFocusAfter = sawBlur ? 0 : null;
+        var next = new Browser { Window = 0x5678, Front = 0x5678, LoseFocusAfter = null };
+        const long takeover = Start + 60_000;
+        var ini = Block("", Host);
+        await StallPass(Block(), Start, stalledAt, () =>
+        {
+            Assert.False(watcher.TryStart(takeover - 1));
+            Assert.True(watcher.TryStart(takeover));
+            var result = watcher.WatchStep(takeover, () => ini, "chrome", takeover, Now, TimeZoneInfo.Utc, Folder, next.Open);
+            Assert.False(result.Performed);
+            Assert.Equal(2, next.Posts.Count);
+        });
+
+        Assert.Empty(credits);
+        Assert.Equal(stalledAt == "probe" ? 2 : 0, browser.Posts.Count);
+        if (stalledAt is "read" or "focus") Assert.Empty(browser.Writes);
+        Assert.False(watcher.TryStart(takeover + 2_000));  // old finally did not release the new pass
+        watcher.Release(takeover);
+        next.LoseFocusAfter = 0;
+        Assert.False(Beat(ini, takeover + 4_999, window: next).Performed);
+        Assert.True(Beat(ini, takeover + 5_000, window: next).Performed);
+        Assert.Equal(new[] { Page, Page }, next.Writes);
+        Assert.Equal(4, next.Posts.Count);
+        Assert.All(next.Posts, key => Assert.Equal(next.Window, key.Window));
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Theory]
+    [InlineData("edit")]
+    [InlineData("back to blocked address")]
+    [InlineData("ended")]
+    public void AnEditOrExpiryDuringCooldownDiscardsOnlyTheOldAttempt(string change)
+    {
+        var ini = Block();
+        Miss(ini);
+        if (change == "edit") browser.Text += "x";
+        if (change == "back to blocked address") browser.Text = Home;
+        Assert.False(Beat(change == "ended" ? Block("other.example") : ini, Start + 2_000).Performed);
+        browser.Focused = true;
+        browser.Text = Page;
+        Assert.False(Beat(ini, Start + 6_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(browser.Writes);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetiringTheSlotDuringARetryReadPreventsEnter(bool site)
+    {
+        var ini = site ? Block("", Host) : Block();
+        Miss(ini);
+        bool retired = false;
+        browser.At = step => { if (step == "read") retired = true; };
+        Assert.False(Beat(ini, Start + 6_000, readConfig: () => retired ? new Ini() : ini).Performed);
+        Assert.True(retired);
+        browser.At = null;
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EndedAfterTypingMeansNoEnterAndNoLaterRetry(bool retry, bool site)
+    {
+        var ini = site ? Block("", Host) : Block();
+        var expired = site ? Block("", Host) : Block();
+        expired.SetKeyValue("Time", "HighWater", Stamp(60));
+        if (retry) Miss(ini);
+        bool ended = false;
+        browser.At = step => { if (step == "typed") ended = true; };
+        Assert.False(Beat(ini, Start + 6_000, readConfig: () => ended ? expired : ini).Performed);
+        Assert.True(ended);
+        browser.At = null;
+        Assert.False(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal(retry ? 2 : 1, browser.Writes.Count);
+        Assert.Equal(retry ? 2 : 0, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AConfigFailureAfterTypingSkipsEnterAndKeepsTheEdit(bool retry)
+    {
+        var ini = Block("", Host);
+        if (retry) Miss(ini);
+        bool typed = false;
+        browser.At = step => { if (step == "typed") typed = true; };
+        Assert.False(Beat(ini, Start + 6_000, readConfig: () => typed ? throw new IOException() : ini).Performed);
+        Assert.True(typed);
+        Assert.Equal(retry ? 2 : 0, browser.Posts.Count);
+        Assert.Empty(credits);
+        Assert.Empty(toasts);
+        browser.At = null;
+        Assert.True(Beat(ini, Start + 12_000).Performed);
+        Assert.Equal(retry ? 3 : 2, browser.Writes.Count);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Theory]
+    [InlineData("text")]
+    [InlineData("window")]
+    [InlineData("fault")]
+    public void TheRetryRechecksTheBarAfterReloadingTheSlot(string change)
+    {
+        var ini = Block();
+        Miss(ini);
+        int reads = 0;
+        Ini Read()
+        {
+            if (++reads == 2)
+            {
+                if (change == "text") browser.Text += "!";
+                if (change == "window") browser.Front++;
+                if (change == "fault") throw new IOException();
+            }
+            return ini;
+        }
+        Assert.False(Beat(ini, Start + 6_000, readConfig: Read).Performed);
+        Assert.Equal(2, reads);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(browser.Writes);
+        Assert.Empty(credits);
+        browser.Text = Home;
+        browser.Front = browser.Window;
+        Assert.True(Beat(ini, Start + 12_000).Performed);   // a new hit still works
+    }
+
+    [Fact]
+    public void AnEditDuringReloadGetsMatchedAgainstTheReloadedRules()
+    {
+        var ini = Block();
+        Miss(ini);
+        var added = Block(Host + "|instagram.com/reels");
+        int reads = 0;
+        Ini Read()
+        {
+            if (++reads == 1) return ini;
+            if (reads == 2) browser.Text = "instagram.com/reels/one";
+            return added;
+        }
+        var result = Beat(ini, Start + 6_000, readConfig: Read);
+        Assert.True(result.Performed);
+        Assert.Equal(new[] { Page, "https://instagram.com/" }, browser.Writes);
+        Assert.Equal("https://instagram.com/", Assert.Single(credits));
+    }
+
+    [Fact]
+    public void SlowProbesUseTheSameHalfSecondBudget()
+    {
+        browser.LoseFocusAfter = null;
+        browser.At = step => { if (step == "probe") browser.Waited += 100; };
+        Assert.False(Beat(Block()).Performed);
+        Assert.InRange(browser.Waited, 500, 600);
+        Assert.Empty(credits);
+    }
+
+    [Theory]
+    [InlineData("read")]
+    [InlineData("focus")]
+    [InlineData("typed")]
+    [InlineData("probe")]
+    public async Task AStalledRetryCannotPostOrCreditAfterItsReplacementSucceeds(string stalledAt)
+    {
+        var ini = Block("", Host);
+        Miss(ini);
+        await StallPass(ini, Start + 6_000, stalledAt, () =>
+            Assert.True(Beat(ini, Start + 66_000).Performed));
+        browser.Focused = true;
+        Assert.False(Beat(ini, Start + 72_000).Performed);
+        Assert.Equal(stalledAt == "probe" ? 6 : 4, browser.Posts.Count);
+        Assert.Equal(stalledAt is "typed" or "probe" ? 3 : 2, browser.Writes.Count);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Theory]
+    [InlineData("typed")]
+    [InlineData("probe")]
+    public async Task AnOvertakenWriteSurvivesAnUnrelatedPass(string stalledAt)
+    {
+        var ini = Block();
+        await StallPass(ini, Start, stalledAt, () =>
+            Assert.False(Beat(ini, Start + 60_000, "notepad").Performed));
+        Assert.Equal(stalledAt == "probe" ? 2 : 0, browser.Posts.Count);
+        Assert.Empty(credits);
+        browser.Focused = false;
+        Assert.True(Beat(ini, Start + 62_000).Performed);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Single(credits);
+    }
+
+    [Fact]
+    public async Task TakeoverCanSubmitTheVisibleEditBeforeSetValueReturns()
+    {
+        var ini = Block("", Host);
+        await StallPass(ini, Start, "typed", () =>
+        {
+            Assert.Empty(browser.Posts);
+            Assert.True(Beat(ini, Start + 60_000).Performed);
+        });
+        browser.Focused = true;
+        Assert.False(Beat(ini, Start + 66_000).Performed);
+        Assert.Equal(new[] { Page, Page }, browser.Writes);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Single(credits);
+        Assert.Single(toasts);
+    }
+
+    [Fact]
+    public async Task AStalledWriteThatNeverTypedLeavesNoAttempt()
+    {
+        var ini = Block();
+        await StallPass(ini, Start, "write", () =>
+            Assert.False(Beat(ini, Start + 60_000, "notepad").Performed), failOnReturn: true);
+        browser.Focused = true;
+        browser.Text = Page;
+        Assert.False(Beat(ini, Start + 66_000).Performed);
+        Assert.Empty(browser.Writes);
+        Assert.Empty(browser.Posts);
+        Assert.Empty(credits);
+    }
+
+    [Fact]
+    public async Task AStaleWriteFailureCannotCancelItsReplacementsMiss()
+    {
+        var ini = Block();
+        browser.LoseFocusAfter = null;
+        await StallPass(ini, Start, "typed", () =>
+        {
+            Assert.False(Beat(ini, Start + 60_000).Performed);
+            // The late provider can't confirm its own edit, even by reading it back.
+            browser.At = step => { if (step == "read") throw new IOException(); };
+        }, failOnReturn: true);
+        Assert.Equal(2, browser.Posts.Count);
+        Assert.Empty(credits);
+        browser.At = null;
+        browser.LoseFocusAfter = 0;
+        Assert.True(Beat(ini, Start + 66_000).Performed);
+        Assert.Equal(3, browser.Writes.Count);
+        Assert.Equal(4, browser.Posts.Count);
+        Assert.Single(credits);
+    }
+}
