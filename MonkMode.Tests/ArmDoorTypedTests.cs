@@ -131,7 +131,7 @@ public class ArmDoorTypedTests : IDisposable
     private static string[] HostsWritten(IEnumerable<string> sites) => MonkMode.Blocker.BuildHostsEntries(sites)
         .Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')[1]).ToArray();
 
-    private static bool IsProtected(string host) => Protected.Any(e => host == e || host.EndsWith("." + e) || e.EndsWith(host));
+    private static bool IsProtected(string host) => Protected.Any(e => host == e || host.EndsWith("." + e));
 
     private static bool IsWhatsApp(string host) => host.Contains("whatsapp") || host == "wa.me" || host.EndsWith(".wa.me");
 
@@ -141,7 +141,7 @@ public class ArmDoorTypedTests : IDisposable
     public void EverySharedAccept_ArmsExactlyItsLine()
     {
         var cases = Shared("accept");
-        Assert.Equal(19, cases.Length);
+        Assert.Equal(22, cases.Length);
         foreach (var c in cases)
         {
             Assert.Equal($"armed {End}\n", Answer("v1 " + string.Join(' ', c.Words)).Result);
@@ -153,7 +153,7 @@ public class ArmDoorTypedTests : IDisposable
     public void EverySharedRefusal_ArmsNothing_WithItsReason_NeverQuoted()
     {
         var cases = Shared("refuse");
-        Assert.Equal(78, cases.Length);
+        Assert.Equal(83, cases.Length);
         foreach (var c in cases) Refused("v1 " + string.Join(' ', c.Words), c.Reason);
     }
 
@@ -242,9 +242,9 @@ public class ArmDoorTypedTests : IDisposable
     }
 
     [Fact]
-    public void EveryProtectedHost_AnythingUnderIt_AndEveryTailOfIt_IsRefused_AsASiteAndAsAPart()
+    public void EveryProtectedHost_AndAnythingUnderIt_IsRefused_AndABareTailOfIt_AsAPartOnly()
     {
-        int seen = 0;
+        int seen = 0, whole = 0;
         foreach (var e in Protected)
         {
             // Every tail that is still a host of two labels: `hub.com` and `b.com` of `github.com`.
@@ -256,13 +256,24 @@ public class ArmDoorTypedTests : IDisposable
                 foreach (var word in new[] { host, host + "/x" })
                 {
                     var p = MonkMode.ArmDoor.PlanRequestLine($"v1 {word} {End}", Now, Uk);
+                    // `hub.com` whole is a site of its own; `google.com` is what mail.google.com sits under.
+                    if (word == host && host != "co.uk" && !IsProtected(host) && !Protected.Any(x => x.EndsWith("." + host)))
+                    {
+                        Assert.True(p.Ok, word + ": " + p.Reason);
+                        Assert.DoesNotContain(HostsWritten(p.Domains), h => IsProtected(h) || IsWhatsApp(h));
+                        foreach (var x in Protected.SelectMany(x => new[] { x, "www." + x, "login." + x }))
+                            Assert.False(mm_notify.UrlWatch.HostCoveredBySites(x, p.Domains), word + " covers " + x);
+                        whole++;
+                        continue;
+                    }
                     Assert.False(p.Ok, word);
                     Assert.Contains(p.Reason, new[] { Never, WhatsAppAddress, "only the ending of an address" });
                     seen++;
                 }
             }
         }
-        Assert.True(seen > 500, seen + " addresses");
+        Assert.True(seen > 300, seen + " addresses");
+        Assert.True(whole > 150, whole + " whole sites");
     }
 
     [Theory]

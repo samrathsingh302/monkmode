@@ -200,12 +200,14 @@ Module ArmDoor
         Return DateTime.SpecifyKind(t - offset, DateTimeKind.Utc)
     End Function
 
-    ' Protected: an entry, anything under one, or the tail of one. The tail counts because --urls
-    ' is a plain text search in the address: "e.ai/new" would hit claude.ai/new.
-    Private Function IsProtected(ByVal host As String) As Boolean
+    ' Protected: an entry, or anything under one. For a part of a site, the tail of one too: --urls
+    ' is a plain text search in the address, so "e.ai/new" would hit claude.ai/new. A whole site is
+    ' blocked by its exact host names, so "ft.com" leaves microsoft.com alone and only the site an
+    ' entry sits under (google.com, for mail.google.com) is refused with it.
+    Private Function IsProtected(ByVal host As String, ByVal whole As Boolean) As Boolean
         For Each entry As String In ProtectedHosts
             If host = entry OrElse host.EndsWith("." & entry, StringComparison.Ordinal) OrElse
-               entry.EndsWith(host, StringComparison.Ordinal) Then Return True
+               entry.EndsWith(If(whole, "." & host, host), StringComparison.Ordinal) Then Return True
         Next
         Return False
     End Function
@@ -222,7 +224,7 @@ Module ArmDoor
         If host.Contains("whatsapp") OrElse host = "wa.me" OrElse host.EndsWith(".wa.me", StringComparison.Ordinal) Then
             Return "a WhatsApp address, use the name whatsapp"
         End If
-        If IsProtected(host) Then Return "an address that is never blocked"
+        If IsProtected(host, slash < 0) Then Return "an address that is never blocked"
         If slash >= 0 Then
             For Each segment As String In word.Substring(slash + 1).Split("/"c)
                 If segment = "." OrElse segment.Contains("..") OrElse Not SegmentRx.IsMatch(segment) Then Return "not a web address"

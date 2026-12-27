@@ -72,7 +72,9 @@ which build is answering.
   one (`youtube.com/shorts`). A site with more than one dot is blocked together with its `www.`,
   `m.`, `web.` and `mobile.` forms. Some addresses are refused always: AI, code, university,
   government, work, mail and sign-in sites, WhatsApp's own hosts, machines on the local network,
-  bare endings such as `co.uk`, and the sites MonkMode reads the time from. A request may be 16
+  bare endings such as `co.uk`, and the sites MonkMode reads the time from. A whole site whose name
+  only ends in the same letters as one of them (`ft.com`, beside `microsoft.com`) is taken; a part
+  of such a site is not, because parts are a plain text search. A request may be 16
   words and 1024 bytes (it was 8 and 256). The door still only ever adds a block.
 
 - **`status` now shows the time a block actually has left.** Expiry is decided against the
