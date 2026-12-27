@@ -19,6 +19,9 @@
     { "words": ["news.google.com", "END"], "args": ["block", "--sites", "news.google.com,www.news.google.com,m.news.google.com,web.news.google.com,mobile.news.google.com", "--until", "END"] },
     { "words": ["xn--bcher-kva.example", "END"], "args": ["block", "--sites", "xn--bcher-kva.example", "--until", "END"] },
     { "words": ["9gag.com", "t.co", "END"], "args": ["block", "--sites", "9gag.com,t.co", "--until", "END"] },
+    { "words": ["ft.com", "END"], "args": ["block", "--sites", "ft.com", "--until", "END"] },
+    { "words": ["soft.com", "END"], "args": ["block", "--sites", "soft.com", "--until", "END"] },
+    { "words": ["e.ai", "END"], "args": ["block", "--sites", "e.ai", "--until", "END"] },
     { "words": ["b1.com", "b2.com", "b3.com", "b4.com", "b5.com", "b6.com", "b7.com", "b8.com", "snapchat", "tiktok", "instagram", "reddit", "x", "youtube", "whatsapp", "END"], "args": ["block", "--sites", "snapchat.com,snap.com,tiktok.com,vm.tiktok.com,instagram.com,reddit.com,old.reddit.com,new.reddit.com,sh.reddit.com,np.reddit.com,redd.it,i.redd.it,x.com,twitter.com,youtube.com,youtu.be,b1.com,b2.com,b3.com,b4.com,b5.com,b6.com,b7.com,b8.com", "--apps", "WhatsApp.exe,WhatsApp.Root.exe", "--urls", "web.whatsapp.com", "--until", "END"] }
   ],
   "refuse": [
@@ -80,6 +83,11 @@
     { "words": ["login.windows.net", "END"], "reason": "an address that is never blocked" },
     { "words": ["teams.cloud.microsoft", "END"], "reason": "an address that is never blocked" },
     { "words": ["microsoft.com", "END"], "reason": "an address that is never blocked" },
+    { "words": ["login.microsoft.com", "END"], "reason": "an address that is never blocked" },
+    { "words": ["outlook.com", "END"], "reason": "an address that is never blocked" },
+    { "words": ["ft.com/markets", "END"], "reason": "an address that is never blocked" },
+    { "words": ["soft.com/x", "END"], "reason": "an address that is never blocked" },
+    { "words": ["google.co.uk", "END"], "reason": "an address that is never blocked" },
     { "words": ["apple.com", "END"], "reason": "an address that is never blocked" },
     { "words": ["cloudflare.com", "END"], "reason": "an address that is never blocked" },
     { "words": ["laptop.local", "END"], "reason": "an address that is never blocked" },
