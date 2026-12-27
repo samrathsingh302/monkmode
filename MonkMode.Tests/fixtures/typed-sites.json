@@ -77,6 +77,7 @@
     { "words": ["google.com", "END"], "reason": "an address that is never blocked" },
     { "words": ["google.com/search", "END"], "reason": "an address that is never blocked" },
     { "words": ["login.microsoftonline.com", "END"], "reason": "an address that is never blocked" },
+    { "words": ["login.windows.net", "END"], "reason": "an address that is never blocked" },
     { "words": ["teams.cloud.microsoft", "END"], "reason": "an address that is never blocked" },
     { "words": ["microsoft.com", "END"], "reason": "an address that is never blocked" },
     { "words": ["apple.com", "END"], "reason": "an address that is never blocked" },

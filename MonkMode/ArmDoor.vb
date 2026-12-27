@@ -122,6 +122,7 @@ Module ArmDoor
         "ac.uk", "gov.uk", "gradescope.com", "panopto.com", "panopto.eu", "turnitin.com", "turnitinuk.com",
         "microsoft.com", "cloud.microsoft", "microsoftonline.com", "live.com", "office.com", "office365.com",
         "outlook.com", "sharepoint.com", "onedrive.com", "msauth.net", "msftauth.net",
+        "windows.net", "office.net", "skype.com",
         "gmail.com", "googlemail.com", "mail.google.com", "accounts.google.com", "accounts.google.co.uk",
         "googleapis.com", "gstatic.com",
         "apple.com", "cloudflare.com",

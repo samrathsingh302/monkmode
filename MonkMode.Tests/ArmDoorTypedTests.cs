@@ -46,7 +46,7 @@ public class ArmDoorTypedTests : IDisposable
         "github.com githubusercontent.com githubassets.com " +
         "ac.uk gov.uk gradescope.com panopto.com panopto.eu turnitin.com turnitinuk.com " +
         "microsoft.com cloud.microsoft microsoftonline.com live.com office.com office365.com outlook.com " +
-        "sharepoint.com onedrive.com msauth.net msftauth.net " +
+        "sharepoint.com onedrive.com msauth.net msftauth.net windows.net office.net skype.com " +
         "gmail.com googlemail.com mail.google.com accounts.google.com accounts.google.co.uk googleapis.com gstatic.com " +
         "apple.com cloudflare.com " +
         "local localhost lan home internal intranet corp arpa ts.net tailscale.com syncthing.net").Split(' ');
@@ -153,7 +153,7 @@ public class ArmDoorTypedTests : IDisposable
     public void EverySharedRefusal_ArmsNothing_WithItsReason_NeverQuoted()
     {
         var cases = Shared("refuse");
-        Assert.Equal(77, cases.Length);
+        Assert.Equal(78, cases.Length);
         foreach (var c in cases) Refused("v1 " + string.Join(' ', c.Words), c.Reason);
     }
 
