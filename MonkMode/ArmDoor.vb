@@ -21,25 +21,33 @@
 '    `monkmode door` (no arguments) is run every minute as LocalSystem by the MonkMode-ArmDoor
 '    scheduled task (tools\install.ps1). It reads arm REQUESTS a standard user left in
 '    <install dir>\door\inbox\ and arms each valid one exactly as
-'        monkmode block --sites <domains, comma-joined, table order> --until <end>
-'    would, so a block can be armed without a UAC prompt. The door ONLY ADDS: it reaches no
-'    other verb, flag or argument, and nothing in a request is ever a path, a flag or a number
-'    the door passes on - a request names site names from the frozen table below and an end.
+'        monkmode block --sites <domains, comma-joined> --urls <parts, comma-joined> --until <end>
+'    would (a flag with nothing to say is left out), so a block can be armed without a UAC prompt.
+'    The door ONLY ADDS: it reaches no other verb or flag, and nothing in a request is ever a file
+'    path, a flag or a number the door passes on - a request holds site names from the frozen table
+'    below, typed web addresses and an end.
+'
+'    Typed addresses (26/12/2026): a word holding a `.` or a `/` is one. `quora.com` is a whole
+'    site and goes to --sites; `youtube.com/shorts` is a part of one and goes to --urls. AddressFault
+'    is the whole judgement, and ProtectedHosts is what no request can ever block.
 '
 '    WhatsApp (25/12/2026): the name `whatsapp` is the one that is no site. It adds
 '        --apps WhatsApp.exe,WhatsApp.Root.exe --urls web.whatsapp.com
-'    between --sites and --until, both values constants below, and alone it leaves --sites out.
+'    between --sites and --until, both values constants below (typed parts follow the page in
+'    --urls), and alone it leaves --sites out.
 '    It has no domain in the table and never gets one: a WhatsApp host in --sites cuts the
 '    WhatsApp bridge off (row 1940).
 '    Known, not changed here: `block` with --apps and no site source inherits the account's
 '    default site list when one is set (Program.vb:300-303), so a `whatsapp` request alone would
-'    then block those sites too. It can only add.
+'    then block those sites too, and a request with sites and no `whatsapp` inherits its default
+'    apps. It can only add.
 '
-'    Request: inbox\<16 lower-case hex>.req, ASCII, <= 256 bytes, ONE line ending in \n (\r\n
-'    accepted):  v1 <site name>[ <site name>...] <YYYY-MM-DDTHH:MM>   (single spaces).
-'    Validation is a port of ~\.claude\hooks\monk-arm.js plan() (:68-92) and its table
-'    (:28-36): 1-7 distinct known names, the end a real local date and time, at least 2 minutes
-'    and at most 7 days ahead of the door's own clock.
+'    Request: inbox\<16 lower-case hex>.req, ASCII, <= 1024 bytes, ONE line ending in \n (\r\n
+'    accepted):  v1 <name or address>[ <name or address>...] <YYYY-MM-DDTHH:MM>   (single spaces).
+'    Validation is the same as ~\.claude\hooks\monk-arm.js plan() and its table, held together by
+'    MonkMode.Tests\fixtures\typed-sites.json, which both sides run: at most 16 words, distinct
+'    known names and at most 8 distinct addresses, at least one of either, the end a real local
+'    date and time, at least 2 minutes and at most 7 days ahead of the door's own clock.
 '    Result: outbox\<id>.txt, one line - `armed <end>` | `refused <short reason>` | `failed <exit code>`.
 '    The product's output for the arm (the one-time unlock code included) goes NOWHERE: the
 '    console is swapped for TextWriter.Null around the arm, and only the exit code is kept.
@@ -66,7 +74,7 @@ Module ArmDoor
     Friend Const LogName As String = "door.log"
     Friend Const LockName As String = "door.lock"
 
-    Friend Const MaxRequestBytes As Integer = 256
+    Friend Const MaxRequestBytes As Integer = 1024
     Friend Const MaxRequestsPerRun As Integer = 4
     Friend Const LogCapBytes As Long = 256 * 1024
     Friend ReadOnly UnterminatedMaxAge As TimeSpan = TimeSpan.FromMinutes(10)
@@ -77,7 +85,7 @@ Module ArmDoor
     ' The exit code a result records when door processing itself threw (Main's catch-all code).
     Friend Const DoorErrorCode As Integer = 2
 
-    ' ---- the frozen site table: monk-arm.js:28-36, names, domains and order ----
+    ' ---- the frozen site table: monk-arm.js SITES, names, domains and order ----
     Private Const WhatsAppName As String = "whatsapp"
     Private ReadOnly SiteNames As String() = {"snapchat", "tiktok", "instagram", "reddit", "x", "youtube", WhatsAppName}
     Private ReadOnly SiteDomains As String()() = {
@@ -89,18 +97,53 @@ Module ArmDoor
         New String() {"youtube.com", "youtu.be"},
         New String() {}
     }
-    ' What `whatsapp` adds instead of a domain. Constants: no request text ever reaches either flag.
+    ' What `whatsapp` adds instead of a domain. Constants: no request text ever reaches --apps, and
+    ' only a typed part that passed AddressFault stands beside the page in --urls.
     ' Two names: the newer desktop build is reported to run as WhatsApp.Root.exe (web sources, not
     ' read off a running app), which the kill match does not find under WhatsApp.exe. Neither
     ' matches whatsapp-bridge.exe.
     Private Const WhatsAppApps As String = "WhatsApp.exe,WhatsApp.Root.exe"
     Private Const WhatsAppUrls As String = "web.whatsapp.com"
 
-    ' monk-arm.js:39-43. \z, never $: .NET's $ also matches before a final \n.
-    Private Const MaxWords As Integer = 8
+    ' A typed whole site that is one of these is the NAME, as if the name had been given.
+    Private ReadOnly SiteAliases As New Dictionary(Of String, String)(StringComparer.Ordinal) From {
+        {"snapchat.com", "snapchat"}, {"tiktok.com", "tiktok"}, {"instagram.com", "instagram"},
+        {"reddit.com", "reddit"}, {"x.com", "x"}, {"twitter.com", "x"}, {"youtube.com", "youtube"}
+    }
+
+    ' What a typed address can never block: WhatsApp's hosts (the bridge), the work, study and mail
+    ' sites, the sign-in pages, the clock witnesses (www.microsoft.com, www.apple.com and
+    ' www.cloudflare.com: TrustedTime.vb - without them a block outlives its end after a shutdown)
+    ' and the names of machines on the user's own network.
+    Friend ReadOnly ProtectedHosts As String() = {
+        "whatsapp.com", "whatsapp.net", "wa.me",
+        "claude.ai", "claude.com", "anthropic.com",
+        "github.com", "githubusercontent.com", "githubassets.com",
+        "ac.uk", "gov.uk", "gradescope.com", "panopto.com", "panopto.eu", "turnitin.com", "turnitinuk.com",
+        "microsoft.com", "cloud.microsoft", "microsoftonline.com", "live.com", "office.com", "office365.com",
+        "outlook.com", "sharepoint.com", "onedrive.com", "msauth.net", "msftauth.net",
+        "windows.net", "office.net", "skype.com",
+        "gmail.com", "googlemail.com", "mail.google.com", "accounts.google.com", "accounts.google.co.uk",
+        "googleapis.com", "gstatic.com",
+        "apple.com", "cloudflare.com",
+        "local", "localhost", "lan", "home", "internal", "intranet", "corp", "arpa",
+        "ts.net", "tailscale.com", "syncthing.net"
+    }
+
+    ' What Blocker.BuildHostsEntries adds to a site with one dot, and only to that.
+    Private ReadOnly MirrorPrefixes As String() = {"www.", "m.", "web.", "mobile."}
+
+    ' monk-arm.js's limits and patterns. \z, never $: .NET's $ also matches before a final \n.
+    Private Const MaxWords As Integer = 16
+    Private Const MaxAddresses As Integer = 8
+    Private Const MaxAddressChars As Integer = 100
     Private ReadOnly MinAhead As TimeSpan = TimeSpan.FromMinutes(2)
     Private ReadOnly MaxAhead As TimeSpan = TimeSpan.FromDays(7)
-    Private ReadOnly WordRx As New Regex("^[a-z0-9:T-]+\z", RegexOptions.CultureInvariant)
+    Private ReadOnly WordRx As New Regex("^[a-z0-9:T./_@-]+\z", RegexOptions.CultureInvariant)
+    ' Two or more labels of 1 to 63, none led or ended by "-"; the last is letters only or punycode.
+    Private ReadOnly HostRx As New Regex("^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{0,58}[a-z0-9])\z", RegexOptions.CultureInvariant)
+    Private ReadOnly BareEndingRx As New Regex("^(?:ac|co|com|edu|gov|ltd|me|net|ne|nom|nhs|or|org|plc|police|sch)\.[a-z]{2}\z", RegexOptions.CultureInvariant)
+    Private ReadOnly SegmentRx As New Regex("^[a-z0-9_.@-]+\z", RegexOptions.CultureInvariant)
     Private ReadOnly EndRx As New Regex("^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2})\z", RegexOptions.CultureInvariant)
     Private ReadOnly RequestNameRx As New Regex("^[0-9a-f]{16}\.req\z", RegexOptions.CultureInvariant)
 
@@ -119,7 +162,8 @@ Module ArmDoor
         Public Ok As Boolean
         Public Reason As String = ""
         Public Names As String() = New String() {}
-        Public Domains As String() = New String() {}   ' empty for `whatsapp` alone
+        Public Domains As String() = New String() {}   ' --sites; empty when no whole site is asked for
+        Public Parts As String() = New String() {}     ' the typed parts of a site, for --urls
         Public WhatsApp As Boolean
         Public EndWord As String = ""
     End Class
@@ -156,39 +200,96 @@ Module ArmDoor
         Return DateTime.SpecifyKind(t - offset, DateTimeKind.Utc)
     End Function
 
+    ' Protected: an entry, anything under one, or the tail of one. The tail counts because --urls
+    ' is a plain text search in the address: "e.ai/new" would hit claude.ai/new.
+    Private Function IsProtected(ByVal host As String) As Boolean
+        For Each entry As String In ProtectedHosts
+            If host = entry OrElse host.EndsWith("." & entry, StringComparison.Ordinal) OrElse
+               entry.EndsWith(host, StringComparison.Ordinal) Then Return True
+        Next
+        Return False
+    End Function
+
+    ' Why this typed address is refused, or "" when it may be blocked. The order is monk-arm.js's:
+    ' the first fault found is the one answered.
+    Private Function AddressFault(ByVal word As String) As String
+        If word.Length > MaxAddressChars Then Return "an address longer than " & MaxAddressChars & " characters"
+        Dim slash As Integer = word.IndexOf("/"c)
+        Dim host As String = If(slash < 0, word, word.Substring(0, slash))
+        If Not HostRx.IsMatch(host) Then Return "not a web address"
+        If host.StartsWith("www.", StringComparison.Ordinal) Then Return "an address with www. in front"
+        If BareEndingRx.IsMatch(host) Then Return "only the ending of an address"
+        If host.Contains("whatsapp") OrElse host = "wa.me" OrElse host.EndsWith(".wa.me", StringComparison.Ordinal) Then
+            Return "a WhatsApp address, use the name whatsapp"
+        End If
+        If IsProtected(host) Then Return "an address that is never blocked"
+        If slash >= 0 Then
+            For Each segment As String In word.Substring(slash + 1).Split("/"c)
+                If segment = "." OrElse segment.Contains("..") OrElse Not SegmentRx.IsMatch(segment) Then Return "not a web address"
+            Next
+        End If
+        Return ""
+    End Function
+
     ' monk-arm.js plan(), word for word. The refusal reasons never quote the request: the
     ' result and the log are user-readable, and a request file is not trusted to be the user's own.
     Friend Function PlanWords(ByVal words As String(), ByVal nowUtc As DateTime, ByVal tz As TimeZoneInfo) As DoorPlan
         If words Is Nothing OrElse words.Length = 0 Then Return Refuse("no word was given")
         If words.Length > MaxWords Then Return Refuse("more than " & MaxWords & " words")
         For Each w As String In words
-            If w Is Nothing OrElse Not WordRx.IsMatch(w) Then Return Refuse("a word holds a character outside a-z 0-9 : T -")
+            If w Is Nothing OrElse Not WordRx.IsMatch(w) Then Return Refuse("a word holds a character outside a-z 0-9 : T . / _ @ -")
         Next
         Dim last As String = words(words.Length - 1)
         If Not EndRx.IsMatch(last) Then Return Refuse("the last word is not an end YYYY-MM-DDTHH:MM")
-        Dim names As New List(Of String)
+        Dim names As New List(Of String), addresses As New List(Of String)
         For i As Integer = 0 To words.Length - 2
             Dim w As String = words(i)
             If EndRx.IsMatch(w) Then Return Refuse("a second end")
-            If Array.IndexOf(SiteNames, w) < 0 Then Return Refuse("an unknown site name")
-            If names.Contains(w) Then Return Refuse("a repeated site name")
-            names.Add(w)
+            If w.Contains("."c) OrElse w.Contains("/"c) Then
+                Dim fault As String = AddressFault(w)
+                If fault <> "" Then Return Refuse(fault)
+                Dim aliasOf As String = Nothing
+                If SiteAliases.TryGetValue(w, aliasOf) Then w = aliasOf
+            ElseIf Array.IndexOf(SiteNames, w) < 0 Then
+                Return Refuse("an unknown site name")
+            End If
+            If names.Contains(w) OrElse addresses.Contains(w) Then Return Refuse("a repeated site name")
+            If Array.IndexOf(SiteNames, w) >= 0 Then
+                names.Add(w)
+            Else
+                If addresses.Count = MaxAddresses Then Return Refuse("more than " & MaxAddresses & " addresses")
+                addresses.Add(w)
+            End If
         Next
-        If names.Count = 0 Then Return Refuse("no site name")
+        If names.Count = 0 AndAlso addresses.Count = 0 Then Return Refuse("no site name")
         Dim endAt As DateTime? = EndLocal(last, tz)
         If Not endAt.HasValue Then Return Refuse("the end is no real date and time")
         Dim ahead As TimeSpan = EndUtc(endAt.Value, tz) - DateTime.SpecifyKind(nowUtc, DateTimeKind.Utc)
         If ahead < MinAhead Then Return Refuse("the end is less than 2 minutes from now")
         If ahead > MaxAhead Then Return Refuse("the end is more than 7 days from now")
-        Dim ordered As New List(Of String), domains As New List(Of String)
+        Dim ordered As New List(Of String), domains As New List(Of String), parts As New List(Of String)
         For i As Integer = 0 To SiteNames.Length - 1
             If names.Contains(SiteNames(i)) Then
                 ordered.Add(SiteNames(i))
                 domains.AddRange(SiteDomains(i))
             End If
         Next
-        Return New DoorPlan With {.Ok = True, .Names = ordered.ToArray(), .Domains = domains.ToArray(),
-                                  .WhatsApp = names.Contains(WhatsAppName), .EndWord = last}
+        For Each a As String In addresses
+            If a.Contains("/"c) Then
+                parts.Add(a)
+                Continue For
+            End If
+            domains.Add(a)
+            ' `block` adds the mirrors itself to a site with one dot only: bbc.co.uk alone would
+            ' leave www.bbc.co.uk open.
+            If a.IndexOf("."c) <> a.LastIndexOf("."c) Then
+                For Each prefix As String In MirrorPrefixes
+                    domains.Add(prefix & a)
+                Next
+            End If
+        Next
+        Return New DoorPlan With {.Ok = True, .Names = ordered.ToArray(), .Domains = domains.Distinct(StringComparer.Ordinal).ToArray(),
+                                  .Parts = parts.ToArray(), .WhatsApp = names.Contains(WhatsAppName), .EndWord = last}
     End Function
 
     ' A request line (its line end already removed): "v1 " then plan()'s words, single spaces.
@@ -201,11 +302,17 @@ Module ArmDoor
         Return PlanWords(words, nowUtc, tz)
     End Function
 
-    ' The ONE command line a request can reach. One arm, so the sites and WhatsApp end together.
+    ' The ONE command line a request can reach. One arm, so everything in it ends together.
     Friend Function BlockArgsFor(ByVal p As DoorPlan) As String()
         Dim args As New List(Of String) From {"block"}
         If p.Domains.Length > 0 Then args.AddRange({"--sites", String.Join(",", p.Domains)})
-        If p.WhatsApp Then args.AddRange({"--apps", WhatsAppApps, "--urls", WhatsAppUrls})
+        Dim urls As New List(Of String)
+        If p.WhatsApp Then
+            args.AddRange({"--apps", WhatsAppApps})
+            urls.Add(WhatsAppUrls)
+        End If
+        urls.AddRange(p.Parts)
+        If urls.Count > 0 Then args.AddRange({"--urls", String.Join(",", urls)})
         args.AddRange({"--until", p.EndWord})
         Return args.ToArray()
     End Function

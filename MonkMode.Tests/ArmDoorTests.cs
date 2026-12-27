@@ -19,7 +19,8 @@
 // MonkMode.Tests - the arm door (15/12/2026, verified batch "arm door + block page", fix A).
 //
 // `monkmode door` reads requests from door\inbox and arms each valid one as exactly
-// `block --sites <domains> --until <end>`. Every test drives ArmDoor.Run against a GUID temp
+// `block --sites <domains> --until <end>` (typed addresses are in ArmDoorTypedTests).
+// Every test drives ArmDoor.Run against a GUID temp
 // folder with the clock, the time zone and the ARM ACTION injected: the arm here only records
 // the arguments it was handed, so nothing is ever armed, and no test touches hosts, the
 // registry, the SCM or Program Files. Junctions are made with `mklink /J`, which needs no
@@ -111,7 +112,7 @@ public class ArmDoorTests : IDisposable
         return p.ExitCode == 0 && Directory.Exists(link);
     }
 
-    // ---- the frozen table: monk-arm.js:28-36, names, domains and order ----
+    // ---- the frozen table: monk-arm.js SITES, names, domains and order ----
 
     [Fact]
     public void Table_IsMonkArmJsTable_NamesDomainsAndOrder()
@@ -166,15 +167,15 @@ public class ArmDoorTests : IDisposable
     [InlineData("v1 instagram --apps " + End, "an unknown site name")]
     [InlineData("v1 instagram --for " + End, "an unknown site name")]
     [InlineData("v1 instagram --sites " + End, "an unknown site name")]
-    [InlineData("v1 instagram C:\\Windows\\System32\\drivers\\etc\\hosts " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 instagram ../../x " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 \"instagram\" " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 instagram;calc " + End, "a word holds a character outside a-z 0-9 : T -")]
+    [InlineData("v1 instagram C:\\Windows\\System32\\drivers\\etc\\hosts " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("v1 instagram ../../x " + End, "not a web address")]
+    [InlineData("v1 \"instagram\" " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("v1 instagram;calc " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
     [InlineData("v1 instagram " + End + " 2026-12-15T22:00", "a second end")]
     [InlineData("v1 whatsapp-web " + End, "an unknown site name")]
     [InlineData("v1 instagram instagram " + End, "a repeated site name")]
-    [InlineData("v1 Instagram " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 INSTAGRAM " + End, "a word holds a character outside a-z 0-9 : T -")]
+    [InlineData("v1 Instagram " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("v1 INSTAGRAM " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
     [InlineData("v1 instagram 2026-12-15T11:00", "the end is less than 2 minutes from now")]
     [InlineData("v1 instagram 2026-12-15T12:01", "the end is less than 2 minutes from now")]
     [InlineData("v1 instagram 2026-12-22T12:01", "the end is more than 7 days from now")]
@@ -183,12 +184,13 @@ public class ArmDoorTests : IDisposable
     [InlineData("v1 instagram 2026-12-15 21:00", "the last word is not an end YYYY-MM-DDTHH:MM")]
     [InlineData("v2 instagram " + End, "not a v1 request")]
     [InlineData("instagram " + End, "not a v1 request")]
-    [InlineData("v1  instagram " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 instagram\t" + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("v1 instagram " + End + " ", "a word holds a character outside a-z 0-9 : T -")]
+    [InlineData("v1  instagram " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("v1 instagram\t" + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("v1 instagram " + End + " ", "a word holds a character outside a-z 0-9 : T . / _ @ -")]
     [InlineData("v1", "no word was given")]
     [InlineData("v1 " + End, "no site name")]
-    [InlineData("v1 snapchat tiktok instagram reddit x youtube whatsapp whatsapp " + End, "more than 8 words")]
+    [InlineData("v1 snapchat tiktok instagram reddit x youtube whatsapp whatsapp " + End, "a repeated site name")]
+    [InlineData("v1 x x x x x x x x x x x x x x x x " + End, "more than 16 words")]
     [InlineData("v1 instagram " + End + "\rv1 x " + End, "not one line")]
     public void HostileRequest_IsRefused_ArmsNothing(string line, string reason)
     {
@@ -267,14 +269,14 @@ public class ArmDoorTests : IDisposable
         Assert.False(File.Exists(path));
         Assert.Null(Result(Id));
         Assert.Empty(_arms);
-        Assert.Contains("over 256 bytes", LogText());
+        Assert.Contains("over 1024 bytes", LogText());
     }
 
     [Fact]
-    public void ContentOver256Bytes_IsOversize()
+    public void ContentOver1024Bytes_IsOversize()
     {
         var line = "";
-        Assert.Equal(MonkMode.ArmDoor.ContentKind.Oversize, MonkMode.ArmDoor.ClassifyContent(new byte[257], ref line));
+        Assert.Equal(MonkMode.ArmDoor.ContentKind.Oversize, MonkMode.ArmDoor.ClassifyContent(new byte[1025], ref line));
     }
 
     [Fact]
@@ -415,8 +417,8 @@ public class ArmDoorTests : IDisposable
         Assert.Equal(MonkMode.ArmDoor.EntryKind.NotPlain, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.ReparsePoint, 10));
         Assert.Equal(MonkMode.ArmDoor.EntryKind.NotPlain, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Directory, 0));
         Assert.Equal(MonkMode.ArmDoor.EntryKind.NotPlain, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Directory | FileAttributes.ReparsePoint, 0));
-        Assert.Equal(MonkMode.ArmDoor.EntryKind.Oversize, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Archive, 257));
-        Assert.Equal(MonkMode.ArmDoor.EntryKind.Request, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Archive, 256));
+        Assert.Equal(MonkMode.ArmDoor.EntryKind.Oversize, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Archive, 1025));
+        Assert.Equal(MonkMode.ArmDoor.EntryKind.Request, MonkMode.ArmDoor.ClassifyEntry(Id + ".req", FileAttributes.Archive, 1024));
     }
 
     [Theory]

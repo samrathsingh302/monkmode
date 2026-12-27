@@ -67,6 +67,14 @@ which build is answering.
 
 ### Added
 
+- **The arm door takes any typed website.** A request could name only the sites in the door's own
+  table; it can now also hold up to eight typed addresses: a whole site (`quora.com`) or a part of
+  one (`youtube.com/shorts`). A site with more than one dot is blocked together with its `www.`,
+  `m.`, `web.` and `mobile.` forms. Some addresses are refused always: AI, code, university,
+  government, work, mail and sign-in sites, WhatsApp's own hosts, machines on the local network,
+  bare endings such as `co.uk`, and the sites MonkMode reads the time from. A request may be 16
+  words and 1024 bytes (it was 8 and 256). The door still only ever adds a block.
+
 - **`status` now shows the time a block actually has left.** Expiry is decided against the
   monotonic high-water mark, which only advances while the service runs, so the stored end
   stamp is not a wall-clock promise: an hour spent shut down or asleep pushes the real end an

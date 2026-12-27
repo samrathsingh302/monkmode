@@ -165,16 +165,15 @@ public class ArmDoorWhatsAppTests : IDisposable
     [InlineData("whatsapp --urls " + End, "an unknown site name")]
     [InlineData("whatsapp --sites " + End, "an unknown site name")]
     [InlineData("whatsapp c:x " + End, "an unknown site name")]
-    [InlineData("whatsapp C:\\x " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("whatsapp web.whatsapp.com " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("whatsapp whatsapp.net " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("whatsapp chrome.exe " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("whatsapp,chrome " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("whatsapp.exe " + End, "a word holds a character outside a-z 0-9 : T -")]
-    [InlineData("WhatsApp " + End, "a word holds a character outside a-z 0-9 : T -")]
+    [InlineData("whatsapp C:\\x " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("whatsapp web.whatsapp.com " + End, "a WhatsApp address, use the name whatsapp")]
+    [InlineData("whatsapp whatsapp.net " + End, "a WhatsApp address, use the name whatsapp")]
+    [InlineData("whatsapp,chrome " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
+    [InlineData("whatsapp.exe " + End, "a WhatsApp address, use the name whatsapp")]
+    [InlineData("WhatsApp " + End, "a word holds a character outside a-z 0-9 : T . / _ @ -")]
     [InlineData("whatsapp-web " + End, "an unknown site name")]
     [InlineData("whatsapp-bridge " + End, "an unknown site name")]
-    [InlineData("snapchat tiktok instagram reddit x youtube whatsapp whatsapp " + End, "more than 8 words")]
+    [InlineData("snapchat tiktok instagram reddit x youtube whatsapp whatsapp " + End, "a repeated site name")]
     [InlineData("snapchat tiktok instagram reddit x youtube youtube " + End, "a repeated site name")]
     [InlineData("whatsapp", "the last word is not an end YYYY-MM-DDTHH:MM")]
     [InlineData(End + " whatsapp", "the last word is not an end YYYY-MM-DDTHH:MM")]
@@ -186,7 +185,8 @@ public class ArmDoorWhatsAppTests : IDisposable
         Assert.Equal($"refused {reason}\n", Answer("v1 " + words));
 
         Assert.Empty(_arms);
-        Assert.DoesNotContain("whatsapp", File.ReadAllText(Path.Combine(_root, "door.log")), StringComparison.OrdinalIgnoreCase);
+        // The whole log is the id and the fixed reason, which may itself say "use the name whatsapp".
+        Assert.Equal($"2026-12-25T12:00:00Z {Id} refused {reason}\r\n", File.ReadAllText(Path.Combine(_root, "door.log")));
     }
 
     // ---- what `block` and the enforcers make of the two constants ----
